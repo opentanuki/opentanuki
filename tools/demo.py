@@ -17,10 +17,12 @@ def main():
         worker = Thread(target=server.serve_forever, daemon=True)
         worker.start()
         try:
-            kernels = [ot.algorithm.get(map="quaternion-multiplication", client=client,
-                                        strategy=strategy, dtype=dtype, batch_size=BATCH)
-                       for dtype in (np.float64, np.float32)
-                       for strategy in ("fastest", "most-accurate")]
+            kernels = []
+            for dtype in (np.float64, np.float32):
+                options = dict(map="quaternion-multiplication", client=client, dtype=dtype, batch_size=BATCH)
+                kernels.append(("default", ot.algorithm.get(**options)))
+                for strategy in ("fastest", "most-accurate"):
+                    kernels.append((strategy, ot.algorithm.get(strategy=strategy, **options)))
             requests = server.requests
             print("Local v1 API", server.url)
             print("Leaderboard reads", sum(p.endswith("/leaders.json") for p in requests))
@@ -33,19 +35,20 @@ def main():
             server.shutdown()
             worker.join()
         print("Server stopped. Executing", BATCH, "products per kernel")
-        for mul in kernels:
+        for strategy, mul in kernels:
             x, y, ref = inputs(mul.dtype.type)
             out = np.empty_like(x)
             mul(x, y, out=out)
             pick = mul.selection
             diff = out - ref
             errors = np.sqrt((diff*diff).sum(axis=1) / (ref*ref).sum(axis=1))
-            if errors.max() > 64*np.finfo(mul.dtype).eps:
+            if not np.isfinite(errors).all() or errors.max() > 64*np.finfo(mul.dtype).eps:
                 raise RuntimeError("Incorrect product")
             if pick.strategy == "most-accurate" and float(errors.max()) != pick.score:
                 raise RuntimeError("Observed maximum did not reproduce")
-            print(mul.dtype.name, pick.strategy, mul.implementation, pick.kernel, pick.backend,
-                  pick.metric, pick.score)
+            np.testing.assert_array_equal(mul(x[0], y[0]), out[0])
+            print(mul.dtype.name, strategy, mul.implementation, "measured", pick.kernel,
+                  "single", mul.kernel_for(1), "batch", mul.kernel_for(BATCH), pick.metric, pick.score)
 
 
 if __name__ == "__main__":

@@ -56,11 +56,10 @@ class Quaternion(unittest.TestCase):
         mul = self.get()
         self.assertIsInstance(mul, ot.Kernel)
         self.assertEqual(mul.artifact, self.sha)
-        self.assertEqual(mul.algorithm, "A000006")
+        self.assertEqual(mul.selection.strategy, "most-accurate")
         self.assertEqual(mul.dtype, np.float64)
-        self.assertEqual((mul.map, mul.implementation, mul.circuit),
-                         ("quaternion-multiplication", "I000007", "C000007"))
-        expected = ["/v1/"+p for p in ("manifest.json", "index/maps.json", self.candidates,
+        self.assertEqual(mul.map, "quaternion-multiplication")
+        expected = ["/v1/"+p for p in ("manifest.json", "index/maps.json", self.candidates, self.board,
                                        self.descriptor, self.binary)]
         self.assertEqual(self.server.requests, expected)
         x = np.array([1., 2., 3., 4.])
@@ -105,8 +104,9 @@ class Quaternion(unittest.TestCase):
     def test_explicit_kernel(self):
         mul = self.get(kernel="K000031")
         self.assertEqual(mul.kernel_for(1024), "K000031")
+        self.assertIsNone(mul.selection)
+        self.assertNotIn("/v1/"+self.board, self.server.requests)
         auto = self.get()
-        self.assertEqual(auto.kernel_for(1), "K000031")
         x = np.arange(68.).reshape(17, 4)
         explicit = self.get(kernel=auto.kernel_for(17))
         np.testing.assert_array_equal(explicit(x, x), auto(x, x))
@@ -187,10 +187,10 @@ class Quaternion(unittest.TestCase):
             d["implementations"][0]["input_dimensions"] = [3, 4]
         with self.alter(self.candidates, shape):
             with self.assertRaisesRegex(ValueError, "registry"):
-                self.get()
+                self.get(kernel="K000031")
         with self.alter(self.candidates, lambda d: d["implementations"][0].update(circuit="C000008")):
             with self.assertRaisesRegex(ot.VerificationError, "export"):
-                self.get()
+                self.get(kernel="K000031")
 
     def test_loopback_only(self):
         self.config.write_bytes(local_site.encode(dict(self.server.config, url="http://example.org/v1")))
@@ -198,6 +198,92 @@ class Quaternion(unittest.TestCase):
             ot.Client(self.config)
 
     board = "maps/M000001/leaders.json"
+
+    def test_default_accuracy_with_native_dispatch(self):
+        rng = np.random.default_rng(111)
+        rows = json.loads(self.server.files["maps/M000001/performance.json"])["measurements"]
+        for dtype in (np.float64, np.float32):
+            name = np.dtype(dtype).name
+            with self.subTest(dtype=name):
+                mul = self.get(dtype=dtype)
+                pinned = self.get(strategy="most-accurate", dtype=dtype)
+                alias = self.get(strategy="default", dtype=dtype, batch_size=4096,
+                                 profile_id=pinned.selection.profile_id, error_metric="relative-l2")
+                self.assertEqual(mul.selection, pinned.selection)
+                self.assertEqual(alias.selection, mul.selection)
+                self.assertEqual((mul.algorithm, mul.circuit, mul.implementation, mul.artifact),
+                                 (pinned.algorithm, pinned.circuit, pinned.implementation, pinned.artifact))
+                record = next(r for r in self.built[0] if r["id"] == mul.implementation)
+                ids = {b: v["kernel"] for b, v in record["variants"].items()}
+                measured = {r["kernel"] for r in rows if r["dtype"] == name}
+                # The server measured only CPU-supported variants. Check the
+                # native dispatch thresholds independently of kernel_for().
+                for n in (1, 2, 4, 8, 16, 4096, 4097):
+                    widths = (("avx512", 64), ("avx2", 32), ("sse2", 16), ("neon", 16))
+                    expected = next((ids[b] for b, width in widths if ids[b] in measured
+                                     and n * mul.dtype.itemsize >= width), ids["scalar"])
+                    self.assertEqual(mul.kernel_for(n), expected)
+                    self.assertEqual(alias.kernel_for(n), expected)
+                    self.assertEqual(pinned.kernel_for(n), pinned.selection.kernel)
+                    x, y = rng.standard_normal((2, n, 4), dtype=dtype)
+                    out = np.empty_like(x)
+                    with patch.dict(self.server.files, {}, clear=True):
+                        self.assertIs(mul(x, y, out=out), out)
+                        np.testing.assert_array_equal(out, pinned(x, y))
+        self.assertEqual(self.server.requests.count("/v1/"+self.binary), 1)
+        self.assertFalse(any("performance.json" in p or "snapshot" in p for p in self.server.requests))
+
+    def test_default_follows_accuracy_refresh(self):
+        before = self.get()
+        other = "K000031" if before.implementation == "I000010" else "K000046"
+        target = self.get(kernel=other)
+
+        def republish(board):
+            entry = board["profiles"][before.selection.profile_id]
+            pick = entry["leaders"]["most_accurate"]["relative-l2"]["l2"]
+            pick.update(kernel=other, backend="scalar", implementation=target.implementation,
+                        algorithm=target.algorithm, circuit=target.circuit, benchmark="local-refresh",
+                        score=before.selection.score / 2)
+
+        with self.alter(self.board, republish):
+            after = self.get()
+        self.assertEqual(before.update, after.update)
+        self.assertEqual(after.implementation, target.implementation)
+        self.assertNotEqual(before.implementation, after.implementation)
+        self.assertEqual(after.kernel_for(1), other)
+        self.assertEqual(self.server.requests.count("/v1/"+self.binary), 1)
+
+    def test_default_needs_valid_accuracy_winner(self):
+        def no_accuracy(board):
+            for entry in board["profiles"].values():
+                del entry["leaders"]["most_accurate"]
+
+        with self.alter(self.board, no_accuracy), self.assertRaises(LookupError):
+            self.get()
+        with self.assertRaises(LookupError):
+            self.get(batch_size=3)
+        with self.assertRaises(LookupError):
+            self.get(error_metric="unknown")
+        with self.alter(self.board, lambda d: d.update(revision=2)):
+            with self.assertRaises(ot.VerificationError):
+                self.get()
+        self.assertNotIn("/v1/"+self.binary, self.server.requests)
+
+    def test_default_rejects_winner_without_its_own_artifact(self):
+        profiles = json.loads(self.server.files[self.board])["profiles"].values()
+        entry = next(e for e in profiles if e["profile"]["dtype"] == "float64")
+        winner = entry["leaders"]["most_accurate"]["relative-l2"]["l2"]
+
+        def remove_build(doc):
+            for impl in doc["implementations"]:
+                for variant in impl["kernels"]:
+                    if variant["id"] == winner["kernel"]:
+                        variant["artifacts"].clear()
+
+        with self.alter(self.candidates, remove_build):
+            with self.assertRaisesRegex(ot.VerificationError, "artifact"):
+                self.get()
+        self.assertNotIn("/v1/"+self.binary, self.server.requests)
 
     def test_ranked_end_to_end(self):
         rows = json.loads(self.server.files["maps/M000001/performance.json"])["measurements"]

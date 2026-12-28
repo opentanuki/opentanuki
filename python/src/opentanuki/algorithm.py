@@ -15,10 +15,11 @@ _FEATURES = {"scalar": set(), "sse2": {"sse2"}, "avx2": {"avx2", "fma"},
 
 def get(*, map, client=None, dtype=np.float64, backend="auto", kernel=None, strategy="default",
         batch_size=None, profile_id=None, error_metric=None, normalization=None):
-    """Bind a default, an explicit kernel or an exact v1 leaderboard winner.
+    """By default, run the accuracy winner's implementation with CPU dispatch.
 
-    For fastest or most-accurate, batch_size selects the benchmark profile.
-    Inspect the bound kernel's selection for its score and measurement source.
+    Explicit fastest and most-accurate strategies pin the measured backend.
+    batch_size selects a benchmark profile. selection describes the measurement,
+    and kernel_for(n) reports the actual kernel for a batch of n products.
 
     Inputs must be aligned, native-endian C-contiguous NumPy arrays with
     identical batch axes. Use out= for disjoint, preallocated output.
@@ -26,11 +27,11 @@ def get(*, map, client=None, dtype=np.float64, backend="auto", kernel=None, stra
     strategy = strategy.replace("_", "-")
     if strategy not in ("default", "fastest", "most-accurate"):
         raise ValueError("Unknown strategy")
-    if strategy == "default" and (batch_size is not None or profile_id is not None):
-        raise ValueError("A benchmark profile requires a leaderboard strategy")
     if strategy != "default" and (backend != "auto" or kernel is not None):
         raise ValueError("Choose either a leaderboard strategy or an explicit backend or kernel")
-    if strategy != "most-accurate" and (error_metric is not None or normalization is not None):
+    if kernel is not None and any(v is not None for v in (batch_size, profile_id, error_metric, normalization)):
+        raise ValueError("An explicit kernel cannot select a benchmark profile")
+    if strategy == "fastest" and (error_metric is not None or normalization is not None):
         raise ValueError("Error metrics require most-accurate")
     if batch_size is not None and (type(batch_size) is not int or batch_size <= 0):
         raise ValueError("Expected a positive integer batch size")
@@ -57,20 +58,18 @@ def get(*, map, client=None, dtype=np.float64, backend="auto", kernel=None, stra
                   and i["domain"] in (None, "D000001") and i["conditions"] in ({}, {"assumptions": []})
                   and i["batched"] is True and (kernel is None or any(k["id"] == kernel for k in i["kernels"]))]
     selection = artifact = None
-    if strategy != "default":
-        impl, selection, artifact = _leaders.resolve(
-            client, doc, candidates, strategy, dt.name, batch_size, profile_id, error_metric, normalization)
-        kernel, backend = selection.kernel, selection.backend
-    else:
-        if len(candidates) > 1:
-            preferred = client._defaults.get(mid)
-            if preferred:
-                candidates = [i for i in candidates if i["id"] == preferred]
-            else:
-                candidates = [i for i in candidates if i["default"]]
+    if kernel is not None:
         if len(candidates) != 1:
-            raise LookupError("No unique eligible implementation for this request")
+            raise LookupError("No unique eligible implementation for this kernel")
         impl, = candidates
+    else:
+        ranking = "most-accurate" if strategy == "default" else strategy
+        impl, selection, artifact = _leaders.resolve(
+            client, doc, candidates, ranking, dt.name, batch_size, profile_id, error_metric, normalization)
+        # The default keeps the winning implementation and artifact, but leaves
+        # backend selection to the native dispatcher for each actual batch.
+        if strategy != "default":
+            kernel, backend = selection.kernel, selection.backend
     variants = {}
     for k in impl["kernels"]:
         b = k["backend"]

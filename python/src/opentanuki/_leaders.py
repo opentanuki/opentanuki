@@ -75,10 +75,16 @@ def resolve(client, doc, candidates, strategy, dtype, batch_size, profile_id, me
     fields = ("domain", "basis", "input_dimensions", "output_dimension", "conditions")
     eligible = [i for i in candidates if i["id"] == pick["implementation"]
                 and i["algorithm"] == pick["algorithm"] and i["circuit"] == pick["circuit"]
-                and all(p[f] == i[f] for f in fields)
-                and any(k["id"] == pick["kernel"] and k["backend"] == pick["backend"]
-                        for k in i["kernels"])]
+                and all(p[f] == i[f] for f in fields)]
     require(len(eligible) == 1, "Leaderboard winner does not match candidate metadata")
+    # Check the measured kernel itself even when dispatch may use a sibling.
+    artifacts = (a for k in eligible[0]["kernels"]
+                 if k["id"] == pick["kernel"] and k["backend"] == pick["backend"]
+                 for a in k["artifacts"])
+    require(any(a["sha256"] == pick["artifact"] and dtype in a["data_types"]
+                and p["layout"] in a["layouts"] and a["os"] == target["os"]
+                and a["architecture"] == target["architecture"] and a["abi_version"] == 3
+                for a in artifacts), "Leaderboard winner has no matching artifact")
     selection = Selection(strategy, pick["kernel"], pick["backend"], key, pick["benchmark"],
                           p["batch_size"], score, metric if strategy == "most-accurate"
                           else "median_ns_per_element", normalization if strategy == "most-accurate"

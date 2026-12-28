@@ -15,16 +15,16 @@ import opentanuki as ot
 
 client = ot.Client(".local/client.json")
 options = dict(map="quaternion-multiplication", client=client, batch_size=4096)
+multiply = ot.algorithm.get(**options)
 fast = ot.algorithm.get(strategy="fastest", **options)
-accurate = ot.algorithm.get(strategy="most-accurate", **options)
 
 rng = np.random.default_rng(44)
 x, y = rng.standard_normal((2, 4096, 4))
-z = fast(x, y)
+z = multiply(x, y)
 out = np.empty_like(x)
-accurate(x, y, out=out)
-print(fast.selection)
-print(accurate.selection)
+fast(x, y, out=out)
+print(multiply.selection)       # Measured accuracy winner
+print(multiply.kernel_for(4096))  # Kernel chosen for 4,096 products
 ```
 
 Set `OPENTANUKI_CONFIG` to the configuration path to omit `client=`.
@@ -32,9 +32,9 @@ The ID `M000001` and the slug `quaternion-multiplication` both work.
 
 | Strategy | Selection rule |
 |---|---|
-| `fastest` | Lowest median nanoseconds per product on the matching dedicated run |
-| `most-accurate` or `most_accurate` | Lowest maximum observed error for the specified metric and normalization |
-| `default` or omitted | Local default implementation with native CPU dispatch |
+| `default` or omitted | Select the most accurate implementation and let C choose a backend for each batch |
+| `most-accurate` or `most_accurate` | Pin the exact kernel with the lowest maximum observed error |
+| `fastest` | Pin the exact kernel with the lowest median nanoseconds per product on the matching dedicated run |
 
 The default error metric is `relative-l2` with normalization `l2`. For each
 quaternion this divides the Euclidean length of the error by the length of
@@ -44,15 +44,18 @@ The API breaks ties by kernel ID, artifact digest and benchmark ID in order.
 For ranked selection, `batch_size` specifies the measured workload. Omit it
 when only one profile matches. Supply `profile_id` to distinguish multiple
 protocols or workloads. A missing or ambiguous match raises `LookupError`.
-The callable pins the selected backend. It can multiply other batch sizes
-without contacting the server, but the score describes only the measured
-size. Use a fresh binding to select again. A profile from the website
-without a signed artifact cannot authorize kernel execution.
+The default keeps the accuracy winner's implementation and signed library.
+The native dispatcher considers the CPU, precision and actual batch size
+on each call. For example, one product can use scalar code and a larger
+batch can use AVX-512. The score in `multiply.selection` describes the
+measured kernel and workload. Use `multiply.kernel_for(n)` to see the
+kernel chosen for n products. A vector kernel can use scalar code for
+its final partial vector.
 
-The local configuration keeps the eleven-product routine as the default.
-Omit benchmark options for default dispatch or pin `kernel="K000031"`
-explicitly. `mul.kernel_for(n)` reports the kernel ID for n products.
-A vector kernel can use the scalar routine for its final partial vector.
+Pass `backend="scalar"` to use that backend of the winning implementation.
+An explicit kernel ID such as `kernel="K000031"` bypasses ranking entirely.
+Use a fresh binding to pick up a leaderboard update. A profile from the
+website without a signed artifact cannot authorize kernel execution.
 
 ## Run the local example
 
@@ -83,7 +86,7 @@ python -m unittest -v
 
 The demo benchmarks both implementations, uses the v1 API generator to
 publish native leaders, downloads one library into an empty cache, stops
-the server and checks four bindings offline. Each measurement uses a
+the server and checks six bindings offline. Each measurement uses a
 fixed sample of 4,096 quaternion pairs. Timings include the call through
 the extension into a preallocated output and use 31 trials after warmup.
 The dedicated local run measures this machine only. Run-to-run timing

@@ -38,7 +38,6 @@ class Client:
     def __init__(self, config, *, cache_dir=None):
         config = decode(Path(config).read_bytes())
         self.url = config["url"]
-        self._defaults = config.get("defaults", {})
         self._map_index = None
         port = re.fullmatch(r"http://127[.]0[.]0[.]1:([0-9]{1,5})/v1", self.url)
         require(port and 0 < int(port[1]) <= 65535, "Expected the local IPv4 v1 API")

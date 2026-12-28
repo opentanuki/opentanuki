@@ -205,8 +205,7 @@ def site(built, port=0):
     except BaseException:
         server.server_close()
         raise
-    server.config = dict(url=server.url, defaults={"M000001": "I000007"},
-                         public_key=b64encode(key.public_key().public_bytes_raw()).decode())
+    server.config = dict(url=server.url, public_key=b64encode(key.public_key().public_bytes_raw()).decode())
     return server
 
 
