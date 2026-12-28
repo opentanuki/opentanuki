@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=77", "numpy>=2,<3", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "opentanuki"
+version = "1.0.0.dev0"
+description = "Execute signed Open TANUKI kernels on NumPy arrays"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["numpy>=2,<3", "cryptography>=42"]
+license = "MIT"
+
+[project.optional-dependencies]
+demo = ["PyYAML>=6", "jsonschema>=4.18", "rfc8785>=0.1.4"]
+
+[tool.setuptools]
+package-dir = {"" = "python/src"}
+packages = ["opentanuki"]
+
+[tool.setuptools.package-data]
+opentanuki = ["py.typed", "*.pyi"]
