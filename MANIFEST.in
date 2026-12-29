@@ -1,2 +1,5 @@
 recursive-include include *.h
 include LICENSE
+recursive-include src *.c *.inc
+recursive-include tools *.py *.sha256 LICENSE.fastCD
+recursive-include tests *.py

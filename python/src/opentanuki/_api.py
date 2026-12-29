@@ -100,7 +100,7 @@ class Client:
         mid = slugs.get(name, name)
         if mid not in names:
             raise LookupError(f"Unknown map {name}")
-        require(re.fullmatch("M[0-9]{6,}", mid), "Invalid map ID")
+        require(re.fullmatch("M[0-9]{6,}|local-(?:group|loop)-multiplication", mid), "Invalid map ID")
         return mid, names[mid]
 
     def _descriptor(self, sha):

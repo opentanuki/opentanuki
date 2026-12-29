@@ -7,7 +7,7 @@
 #include <fcntl.h>
 #include <stdint.h>
 #include <unistd.h>
-#include "opentanuki/kernel.h"
+#include "opentanuki/coefficients.h"
 
 typedef struct {
     PyObject_HEAD
@@ -17,12 +17,18 @@ typedef struct {
     size_t index;
     int backend, type;
     ot_rows rows;
+    PyArray_Descr *dtype;
+    const ot_coeff_v1 *ops;
+    void *context;
+    int elementwise;
     int (*select)(size_t, size_t, size_t);
     PyObject *algorithm, *artifact, *update, *selection;
     const char *implementation, *circuit, *map;
 } Kernel;
 
 static void release(Kernel *k) {
+    if (k->context) k->ops->destroy(k->context);
+    Py_XDECREF(k->dtype);
     if (k->handle) dlclose(k->handle);
     if (k->fd >= 0) close(k->fd);
     Py_XDECREF(k->algorithm);
@@ -32,9 +38,31 @@ static void release(Kernel *k) {
     Py_TYPE(k)->tp_free((PyObject *)k);
 }
 
-static PyArrayObject *array_arg(PyObject *obj, int type, size_t width, PyArrayObject *first) {
-    if (!PyArray_Check(obj) || PyArray_TYPE((PyArrayObject *)obj) != type ||
-        !PyArray_ISNOTSWAPPED((PyArrayObject *)obj)) {
+static void domain_error(int code) {
+    switch (code) {
+    case OT_MEMORY: PyErr_NoMemory(); break;
+    case OT_DENOMINATOR: PyErr_SetString(PyExc_ZeroDivisionError, "Zero rational denominator"); break;
+    case OT_OVERFLOW: PyErr_SetString(PyExc_OverflowError, "Reduced result exceeds signed int64"); break;
+    case OT_RANGE: PyErr_SetString(PyExc_ValueError, "Noncanonical residue or element index"); break;
+    case OT_BAD_FIELD: PyErr_SetString(PyExc_ValueError, "Invalid modulus, prime or irreducible polynomial"); break;
+    case OT_BAD_TABLE: PyErr_SetString(PyExc_ValueError, "Invalid algebra table or identity"); break;
+    default: PyErr_Format(PyExc_RuntimeError, "Native kernel returned status %d", code);
+    }
+}
+
+static int compatible(Kernel *k, PyArrayObject *a) {
+    PyArray_Descr *actual = PyArray_DESCR(a);
+    if (actual == k->dtype) return 1;
+    if (!PyArray_ISNOTSWAPPED(a) || !PyArray_EquivTypes(actual, k->dtype) ||
+        PyDataType_ALIGNMENT(actual) != PyDataType_ALIGNMENT(k->dtype)) return 0;
+    /* NumPy type equality normally ignores metadata, including the modulus. */
+    PyObject *left = PyDataType_METADATA(actual), *right = PyDataType_METADATA(k->dtype);
+    if (left == right) return 1;
+    return left && right && PyObject_RichCompareBool(left, right, Py_EQ) == 1;
+}
+
+static PyArrayObject *array_arg(PyObject *obj, Kernel *k, size_t width, PyArrayObject *first) {
+    if (!PyArray_Check(obj) || !compatible(k, (PyArrayObject *)obj)) {
         PyErr_SetString(PyExc_TypeError, "Expected a NumPy array of the bound native dtype");
         return NULL;
     }
@@ -44,12 +72,13 @@ static PyArrayObject *array_arg(PyObject *obj, int type, size_t width, PyArrayOb
         PyErr_SetString(PyExc_ValueError, "Expected aligned C-contiguous coefficients");
         return NULL;
     }
-    if (!n || PyArray_DIM(a, n-1) != (npy_intp)width) {
+    if (!k->elementwise && (!n || PyArray_DIM(a, n-1) != (npy_intp)width)) {
         PyErr_Format(PyExc_ValueError, "Expected %zu coefficients on the last axis", width);
         return NULL;
     }
-    if (first && (n != PyArray_NDIM(first) ||
-        memcmp(PyArray_DIMS(a), PyArray_DIMS(first), (n-1)*sizeof(npy_intp)))) {
+    int batch_dims = k->elementwise ? n : n-1;
+    if (first && (n != PyArray_NDIM(first) || (batch_dims &&
+        memcmp(PyArray_DIMS(a), PyArray_DIMS(first), batch_dims*sizeof(npy_intp))))) {
         PyErr_SetString(PyExc_ValueError, "Batch shapes must agree");
         return NULL;
     }
@@ -60,6 +89,11 @@ static int overlaps(PyArrayObject *x, PyArrayObject *y) {
     uintptr_t a = (uintptr_t)PyArray_DATA(x), b = (uintptr_t)PyArray_DATA(y);
     size_t nx = PyArray_NBYTES(x), ny = PyArray_NBYTES(y);
     return nx && ny && (a <= b ? b-a < nx : a-b < ny);
+}
+
+static inline int run_rows(Kernel *k, const void *const *inputs, void *dest, size_t count) {
+    if (k->ops) return k->ops->evaluate(k->context, inputs, dest, count);
+    return k->rows(inputs, dest, count, k->backend);
 }
 
 static PyObject *evaluate(Kernel *k, PyObject *args, PyObject *kw) {
@@ -73,14 +107,14 @@ static PyObject *evaluate(Kernel *k, PyObject *args, PyObject *kw) {
     const void *inputs[OT_MAX_ARITY];
     PyArrayObject *first = NULL, *result;
     for (size_t i = 0; i < info->arity; ++i) {
-        PyArrayObject *a = array_arg(PyTuple_GET_ITEM(args, i), k->type,
+        PyArrayObject *a = array_arg(PyTuple_GET_ITEM(args, i), k,
                                      info->input_dimensions[i], first);
         if (!a) return NULL;
         if (!i) first = a;
         inputs[i] = PyArray_DATA(a);
     }
     if (out && out != Py_None) {
-        result = array_arg(out, k->type, info->output_dimension, first);
+        result = array_arg(out, k, info->output_dimension, first);
         if (!result) return NULL;
         if (!PyArray_ISWRITEABLE(result)) {
             PyErr_SetString(PyExc_ValueError, "out must be writable");
@@ -96,9 +130,10 @@ static PyObject *evaluate(Kernel *k, PyObject *args, PyObject *kw) {
     } else {
         int n = PyArray_NDIM(first);
         npy_intp shape[NPY_MAXDIMS];
-        memcpy(shape, PyArray_DIMS(first), n*sizeof(*shape));
-        shape[n-1] = (npy_intp)info->output_dimension;
-        result = (PyArrayObject *)PyArray_SimpleNew(n, shape, k->type);
+        if (n) memcpy(shape, PyArray_DIMS(first), n*sizeof(*shape));
+        if (!k->elementwise) shape[n-1] = (npy_intp)info->output_dimension;
+        Py_INCREF(k->dtype);
+        result = (PyArrayObject *)PyArray_SimpleNewFromDescr(n, shape, k->dtype);
         if (!result) return NULL;
     }
     size_t count = PyArray_SIZE(first) / info->input_dimensions[0];
@@ -106,14 +141,15 @@ static PyObject *evaluate(Kernel *k, PyObject *args, PyObject *kw) {
     int status;
     if (count >= 256) {
         Py_BEGIN_ALLOW_THREADS
-        status = k->rows(inputs, dest, count, k->backend);
+        status = run_rows(k, inputs, dest, count);
         Py_END_ALLOW_THREADS
     } else {
-        status = k->rows(inputs, dest, count, k->backend);
+        status = run_rows(k, inputs, dest, count);
     }
     if (status != OT_OK) {
         Py_DECREF(result);
-        return PyErr_Format(PyExc_RuntimeError, "Native kernel returned status %d", status);
+        domain_error(status);
+        return NULL;
     }
     return (PyObject *)result;
 }
@@ -129,7 +165,7 @@ static PyObject *kernel_for(Kernel *k, PyObject *batch) {
 }
 
 static PyObject *get_dtype(Kernel *k, void *unused) {
-    return (PyObject *)PyArray_DescrFromType(k->type);
+    return Py_NewRef(k->dtype);
 }
 
 static PyMemberDef members[] = {
@@ -163,17 +199,26 @@ static int matching(const char *a, const char *b) {
     return a && b && !strcmp(a, b);
 }
 
-/* The generic ABI row pointer handles all arities. The named, typed symbol
-   in the signed export has a different signature and must never be cast. */
+/* Legacy real exports carry typed function symbols, but the generic row
+   entry handles all arities. Coefficient exports name immutable descriptors
+   whose context and dtype are fixed at bind time. */
 static PyObject *bind_library(PyObject *module, PyObject *args) {
     PyObject *file, *dims, *ids, *selection;
     const char *map, *id, *algorithm, *circuit, *symbol, *sha, *update;
     Py_ssize_t width;
     int bytes, backend;
-    if (!PyArg_ParseTuple(args, "OssssO!niiO!sssO", &file, &map, &id, &algorithm, &circuit,
+    PyArray_Descr *dtype = NULL;
+    const char *kind = NULL, *params = NULL;
+    Py_ssize_t len = 0;
+    if (!PyArg_ParseTuple(args, "OssssO!niiO!sssO|O!sy#", &file, &map, &id, &algorithm, &circuit,
                           &PyTuple_Type, &dims, &width, &bytes, &backend, &PyTuple_Type, &ids,
-                          &symbol, &sha, &update, &selection)) return NULL;
-    if (width <= 0 || (bytes != 4 && bytes != 8) || backend < 0 || backend > OT_NEON ||
+                          &symbol, &sha, &update, &selection, &PyArrayDescr_Type, &dtype,
+                          &kind, &params, &len)) return NULL;
+    if (dtype && (!kind || !params || PyDataType_REFCHK(dtype) || !PyDataType_ISLEGACY(dtype) ||
+                  PyDataType_ELSIZE(dtype) != bytes || PyDataType_ALIGNMENT(dtype) < 4 ||
+                  backend != OT_SCALAR || strncmp(symbol, "ot_coeff_v1_", 12)))
+        return PyErr_Format(PyExc_TypeError, "Invalid coefficient binding");
+    if (width <= 0 || (!dtype && bytes != 4 && bytes != 8) || backend < 0 || backend > OT_NEON ||
         PyTuple_GET_SIZE(ids) != OT_NEON + 1)
         return PyErr_Format(PyExc_ValueError, "Invalid binding parameters");
 
@@ -195,20 +240,50 @@ static PyObject *bind_library(PyObject *module, PyObject *args) {
         goto fail;
     }
     int (*abi)(void) = dlsym(k->handle, "ot_abi_version");
-    size_t (*count)(void) = dlsym(k->handle, "ot_implementation_count");
-    const ot_implementation_info *(*at)(size_t) = dlsym(k->handle, "ot_implementation_at");
-    int (*available)(size_t, int) = dlsym(k->handle, "ot_implementation_available");
-    k->select = dlsym(k->handle, "ot_implementation_select");
-    if (!abi || abi() != OT_ABI_VERSION || !count || !at || !available || !k->select ||
-        !dlsym(k->handle, symbol)) goto mismatch;
-    size_t total = count();
-    for (size_t i = 0; i < total; ++i) {
-        const ot_implementation_info *row = at(i);
-        if (row && matching(row->id, id)) {
-            k->index = i;
-            k->info = row;
-            break;
+    if (!abi || abi() != OT_ABI_VERSION) goto mismatch;
+    if (dtype) {
+        const ot_coeff_v1 *ops = dlsym(k->handle, symbol);
+        if (!ops || ops->magic != OT_COEFF_MAGIC || !matching(ops->dtype, kind) ||
+            !matching(ops->algorithm, algorithm) || !ops->create || !ops->destroy || !ops->evaluate ||
+            !matching(ops->info.id, id)) goto mismatch;
+        if ((!strcmp(kind, "int64") || !strcmp(kind, "complex128") || !strcmp(kind, "rational64"))
+            && PyDataType_ALIGNMENT(dtype) < 8) goto mismatch;
+        k->ops = ops;
+        k->info = &ops->info;
+        size_t itemsize = 0;
+        int status;
+        Py_BEGIN_ALLOW_THREADS
+        status = ops->create((const unsigned char *)params, (size_t)len, &k->context, &itemsize);
+        Py_END_ALLOW_THREADS
+        if (status != OT_OK) { domain_error(status); goto fail; }
+        if (itemsize != (size_t)bytes) goto mismatch;
+        k->dtype = (PyArray_Descr *)Py_NewRef(dtype);
+        k->elementwise = !strcmp(kind, "group32") || !strcmp(kind, "loop32");
+    } else {
+        size_t (*count)(void) = dlsym(k->handle, "ot_implementation_count");
+        const ot_implementation_info *(*at)(size_t) = dlsym(k->handle, "ot_implementation_at");
+        int (*available)(size_t, int) = dlsym(k->handle, "ot_implementation_available");
+        k->select = dlsym(k->handle, "ot_implementation_select");
+        if (!count || !at || !available || !k->select || !dlsym(k->handle, symbol)) goto mismatch;
+        size_t total = count();
+        for (size_t i = 0; i < total; ++i) {
+            const ot_implementation_info *row = at(i);
+            if (row && matching(row->id, id)) {
+                k->index = i;
+                k->info = row;
+                break;
+            }
         }
+        if (!k->info) goto mismatch;
+        if (!available(k->index, backend)) {
+            PyErr_SetString(PyExc_RuntimeError, "Backend unavailable on this CPU");
+            goto fail;
+        }
+        k->type = bytes == 4 ? NPY_FLOAT : NPY_DOUBLE;
+        k->dtype = PyArray_DescrFromType(k->type);
+        if (!k->dtype) goto fail;
+        k->rows = bytes == 4 ? k->info->f32 : k->info->f64;
+        if (!k->rows) goto mismatch;
     }
     const ot_implementation_info *info = k->info;
     if (!info || !matching(info->map, map) || !matching(info->circuit, circuit) ||
@@ -226,13 +301,6 @@ static PyObject *bind_library(PyObject *module, PyObject *args) {
         if (!PyUnicode_Check(expected) || !matching(info->kernels[b], PyUnicode_AsUTF8(expected)))
             goto mismatch;
     }
-    if (!available(k->index, backend)) {
-        PyErr_SetString(PyExc_RuntimeError, "Backend unavailable on this CPU");
-        goto fail;
-    }
-    k->type = bytes == 4 ? NPY_FLOAT : NPY_DOUBLE;
-    k->rows = bytes == 4 ? info->f32 : info->f64;
-    if (!k->rows) goto mismatch;
     k->backend = backend;
     k->implementation = info->id;
     k->circuit = info->circuit;

@@ -15,28 +15,33 @@ SEED = 44
 
 
 def inputs(dtype):
-    # At most 60 significant bits per exact output coefficient including
+    # At most 62 significant bits per exact output coefficient including
     # accumulation. The inputs are exact dyadics in the target precision.
     if np.finfo(np.longdouble).nmant < 63:
         raise RuntimeError("The demo needs at least 64 bits of significand for its reference")
-    scale = 2**(29 if dtype == np.float64 else 15)
+    scale = 2**(15 if dtype == np.float32 else 29)
     rng = np.random.default_rng(SEED)
-    x, y = rng.integers(-scale, scale, (2, BATCH, 4)).astype(dtype) / dtype(scale)
-    a, b = x.astype(np.longdouble), y.astype(np.longdouble)
+    data = rng.integers(-scale, scale, (2, BATCH, 4)).astype(dtype)
+    reference_type = np.longdouble
+    if dtype == np.complex128:
+        data += 1j*rng.integers(-scale, scale, data.shape)
+        reference_type = np.clongdouble
+    x, y = data / dtype(scale)
+    a, b = x.astype(reference_type), y.astype(reference_type)
     scalar = a[:, :1]*b[:, :1] - (a[:, 1:]*b[:, 1:]).sum(axis=1, keepdims=True)
     vector = a[:, :1]*b[:, 1:] + b[:, :1]*a[:, 1:] + np.cross(a[:, 1:], b[:, 1:])
     ref = np.concatenate([scalar, vector], axis=1)
     return x, y, ref
 
 
-def benchmark(records, backends, sha, raw):
+def benchmark(records, backends, sha, raw, *, complex_only=False):
     rows = []
     # Bind the just-built kernel file locally. The client independently downloads
     # and verifies the served bytes. No private key or benchmark code ships in it.
     with NamedTemporaryFile(suffix=".so") as file:
         file.write(raw)
         file.flush()
-        for dtype in (np.float32, np.float64):
+        for dtype in ((np.complex128,) if complex_only else (np.float32, np.float64)):
             dt = np.dtype(dtype)
             x, y, ref = inputs(dtype)
             out = np.empty_like(x)
@@ -45,11 +50,12 @@ def benchmark(records, backends, sha, raw):
                 ids = tuple(record["variants"].get(b, {}).get("kernel") for b in _BACKENDS)
                 for b in backends:
                     slot = _BACKENDS.index(b)
+                    extra = (dt, dt.name, b"") if complex_only else ()
                     try:
                         fn = _core.bind(file, record["family"], record["id"], record["algorithm"],
                                         record["circuit"], tuple(record["input_dimensions"]),
                                         record["output_dimension"], dt.itemsize, slot, ids,
-                                        record["symbols"][dt.name], sha, "local-benchmark", None)
+                                        record["symbols"][dt.name], sha, "local-benchmark", None, *extra)
                     except RuntimeError as exc:
                         if "unavailable on this CPU" in str(exc):
                             continue
@@ -70,7 +76,7 @@ def benchmark(records, backends, sha, raw):
             for kid, fn in routines.items():
                 fn(x, y, out=out)
                 diff = out - ref
-                errors = np.sqrt((diff*diff).sum(axis=1) / (ref*ref).sum(axis=1))
+                errors = np.sqrt((abs(diff)**2).sum(axis=1) / (abs(ref)**2).sum(axis=1))
                 if not np.isfinite(errors).all() or errors.max() > 64*np.finfo(dtype).eps:
                     raise ValueError(f"Bad quaternion product from {kid}")
                 timing = dict(samples=TRIALS, median_ns_per_element=median(times[kid]),

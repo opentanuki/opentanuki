@@ -1,14 +1,11 @@
 """Exercise the real loopback API and upstream C kernels, including cache misses."""
 import json
-from pathlib import Path
-from tempfile import TemporaryDirectory
-from threading import Thread
-import unittest
 from unittest.mock import patch
 
 import numpy as np
 import opentanuki as ot
 from tools import local_site
+from .local import LocalAPI
 
 
 def reference(x, y):
@@ -20,38 +17,7 @@ def reference(x, y):
                            a*v + b*u + np.cross(u, v)), axis=-1)
 
 
-class Quaternion(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.built = local_site.build()
-        cls.server = local_site.site(cls.built)
-        cls.addClassCleanup(cls.server.server_close)
-        worker = Thread(target=cls.server.serve_forever, daemon=True)
-        worker.start()
-        cls.addClassCleanup(worker.join)
-        cls.addClassCleanup(cls.server.shutdown)
-        cls.sha = local_site.digest(cls.built[2])
-        cls.descriptor = f"artifacts/{cls.sha}.json"
-        cls.binary = f"binaries/{cls.sha}.so"
-        cls.candidates = "maps/M000001/kernels.json"
-
-    def setUp(self):
-        tmp = TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.config = Path(tmp.name)/"config.json"
-        self.config.write_bytes(local_site.encode(self.server.config))
-        self.cache = Path(tmp.name)/"cache"
-        self.client = ot.Client(self.config, cache_dir=self.cache)
-        self.server.requests.clear()
-
-    def get(self, **kw):
-        return ot.algorithm.get(map="quaternion-multiplication", client=self.client, **kw)
-
-    def alter(self, path, change):
-        data = json.loads(self.server.files[path])
-        change(data)
-        return patch.dict(self.server.files, {path: local_site.encode(data)})
-
+class Quaternion(LocalAPI):
     def test_cold_warm_and_reuse(self):
         mul = self.get()
         self.assertIsInstance(mul, ot.Kernel)
@@ -128,7 +94,7 @@ class Quaternion(unittest.TestCase):
         with self.assertRaises(TypeError):
             mul(x)
         with self.assertRaises(TypeError):
-            self.get(dtype=np.int64)
+            self.get(dtype=np.int32)
 
     def test_bad_outputs(self):
         mul = self.get()

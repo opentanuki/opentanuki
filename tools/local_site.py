@@ -20,6 +20,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 import rfc8785
 
 from .measure import benchmark
+from . import coefficients
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -44,7 +45,7 @@ def build(root=FIXTURE):
             dest = Path(source)/name
             dest.parent.mkdir(exist_ok=True, parents=True)
             dest.write_bytes(data)
-        return _compile(Path(source))
+        return (*_compile(Path(source)), coefficients.build(Path(source)))
 
 
 def _compile(root):
@@ -114,7 +115,7 @@ def documents(build_result, url, key):
         from generator.native import measurements, check_profile
     finally:
         sys.path.pop(0)
-    records, backends, raw = build_result
+    records, backends, raw, typed = build_result
     r = records[0]
     slug, mid = r["family"], r["map"]
     sha = digest(raw)
@@ -143,24 +144,46 @@ def documents(build_result, url, key):
         implementations.append(impl)
     desc = dict(**system, sha256=sha, size_bytes=len(raw), format="so", source_revision=REVISION,
                 url=url + "/" + binary_path, exports=exports)
-    candidates = dict(map=mid, revision=1, implementations=implementations)
+    # Keep the new library separate. Existing NumPy floating-point clients
+    # neither download GMP-backed code nor acquire a dependency on it.
+    typed_sha = digest(typed)
+    typed_path = f"binaries/{typed_sha}.so"
+    typed_exports = []
+    impls = {mid: implementations}
+    slugs = {slug: mid}
+    for family, impl, export in coefficients.candidates(typed_sha, system):
+        impls.setdefault(export["map"], []).append(impl)
+        slugs[family] = export["map"]
+        typed_exports.append(export)
+    typed_desc = dict(**system, sha256=typed_sha, size_bytes=len(typed), format="so",
+                      source_revision=REVISION, url=url + "/" + typed_path, exports=typed_exports)
+    complex_export = next(e for e in typed_exports if e["dtype"] == "complex128")
+    complex_record = dict(records[1], id=complex_export["implementation"],
+                          symbols={"complex128": complex_export["symbol"]},
+                          variants={"scalar": {"kernel": complex_export["kernel"]}})
     rows = benchmark(records, backends, sha, raw)
+    rows += benchmark([complex_record], ["scalar"], typed_sha, typed, complex_only=True)
     for row in rows:
-        check_profile(row, artifact)
+        check_profile(row, system)
         measurements(row)
-    performance = dict(map=mid, revision=1, measurements=rows)
-    token = digest(rfc8785.dumps([candidates, performance]))
-    candidates["selection_id"] = performance["selection_id"] = token
-    path = f"maps/{mid}/"
+    names = {key: dict(collection="maps", name=name.replace("-", " ").capitalize())
+             for name, key in slugs.items()}
     files = {
         "index.json": {"collections": {"maps": "index/maps.json"}},
-        "index/maps.json": dict(collection="maps", ids={mid: dict(collection="maps", name="Quaternion multiplication")},
-                                slugs={slug: mid}, aliases={}),
-        path+"kernels.json": candidates,
-        path+"performance.json": performance,
-        path+"leaders.json": project(candidates, rows),
+        "index/maps.json": dict(collection="maps", ids=names, slugs=slugs, aliases={}),
         f"artifacts/{sha}.json": sign(key, desc),
+        f"artifacts/{typed_sha}.json": sign(key, typed_desc),
     }
+    for map_id, choices in impls.items():
+        candidates = dict(map=map_id, revision=1, implementations=choices)
+        data = rows if map_id == mid else []
+        performance = dict(map=map_id, revision=1, measurements=data)
+        token = digest(rfc8785.dumps([candidates, performance]))
+        candidates["selection_id"] = performance["selection_id"] = token
+        path = f"maps/{map_id}/"
+        files[path+"kernels.json"] = candidates
+        files[path+"performance.json"] = performance
+        files[path+"leaders.json"] = project(candidates, data)
     uid = uuid.uuid4().hex
     snapshot = gzip.compress(encode(dict(update=uid, files={p: d for p, d in files.items()
                                                             if not p.endswith("/leaders.json")})), mtime=0)
@@ -168,12 +191,12 @@ def documents(build_result, url, key):
     files["manifest.json"] = dict(api_version="1.0.0", update=uid, previous_update=None,
         generated_at=datetime.now(timezone.utc).isoformat(), api_revision="local-fixture",
         database_revision=DATABASE, kernels_revision=REVISION, proof_graphs_revision="unused",
-        publication_policy="lean-verified", statistics={"maps": {"current": 1, "retired": 0}},
-        native_index=digest(encode(desc)), attestations_revision=digest(encode([])),
+        publication_policy="lean-verified", statistics={"maps": {"current": len(impls), "retired": 0}},
+        native_index=digest(encode([desc, typed_desc])), attestations_revision=digest(encode([])),
         signing_keys=["local"], revocations=dict(keys=[], artifacts=[]),
         trust_revision=digest(key.public_key().public_bytes_raw()),
         snapshot=dict(url=snap_path, sha256=digest(snapshot), size_bytes=len(snapshot)))
-    return {**{p: encode(d) for p, d in files.items()}, binary_path: raw, snap_path: snapshot}
+    return {**{p: encode(d) for p, d in files.items()}, binary_path: raw, typed_path: typed, snap_path: snapshot}
 
 
 class Handler(BaseHTTPRequestHandler):

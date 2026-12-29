@@ -18,7 +18,7 @@ def check(api, database, built, files):
     from generator.leaders import project, select
 
     contract = Contract()
-    records, backends, raw = built
+    records, backends, raw, typed = built
     sha = local_site.digest(raw)
     prefix = "maps/M000001/"
 
@@ -26,7 +26,7 @@ def check(api, database, built, files):
         return contract.check(kind, json.loads(files[path]))
 
     manifest = read("manifest", "manifest.json")
-    read("index", "index/maps.json")
+    index = read("index", "index/maps.json")
     read("directory", "index.json")
     contract.check("snapshot", json.loads(gzip.decompress(files[manifest["snapshot"]["url"]])))
     doc = read("candidates", prefix+"kernels.json")
@@ -34,6 +34,29 @@ def check(api, database, built, files):
     leaders = read("leaders", prefix+"leaders.json")
     envelope = read("envelope", f"artifacts/{sha}.json")
     desc = contract.check("descriptor", json.loads(b64decode(envelope["payload"])))
+    typed_sha = local_site.digest(typed)
+    envelope = read("envelope", f"artifacts/{typed_sha}.json")
+    typed_desc = contract.check("descriptor", json.loads(b64decode(envelope["payload"])))
+    if typed_desc["sha256"] != typed_sha or len(typed) != typed_desc["size_bytes"]:
+        raise ValueError("Wrong local coefficient binary")
+    exported = set()
+    for mid in index["ids"]:
+        base = f"maps/{mid}/"
+        choices = read("candidates", base+"kernels.json")
+        results = read("performance", base+"performance.json")
+        board = read("leaders", base+"leaders.json")
+        if board != project(choices, results["measurements"]):
+            raise ValueError(f"Inconsistent leaderboard for {mid}")
+        for impl in choices["implementations"]:
+            if not impl["id"].startswith("local-"):
+                continue
+            for k in impl["kernels"]:
+                for dt in impl["data_types"]:
+                    exported.add((mid, impl["id"], impl["algorithm"], impl["circuit"], k["id"], dt))
+    signed = {(e["map"], e["implementation"], e["algorithm"], e["circuit"], e["kernel"], e["dtype"])
+              for e in typed_desc["exports"]}
+    if signed != exported or len(signed) != 8:
+        raise ValueError("Incomplete coefficient exports")
     paths = ["maps/quaternion-multiplication/map.yml"]
     for r in records:
         paths += [f"algorithms/{r['algorithm_slug']}/algorithm.yml",
@@ -54,9 +77,12 @@ def check(api, database, built, files):
             exports = [e for e in desc["exports"] if e["kernel"] == kid]
             native.by_kernel[kid].append(dict(target, layouts=sorted({e["layout"] for e in exports}),
                                               data_types=sorted({e["dtype"] for e in exports})))
-    native.rows["M000001"] = perf["measurements"]
+    native.rows["M000001"] = [r for r in perf["measurements"] if r["artifact"] == sha]
     candidates, measurements = native.for_map(live["M000001"], live)
-    if candidates != doc["implementations"] or leaders != project(doc, measurements):
+    official = [i for i in doc["implementations"] if not i["id"].startswith("local-")]
+    if candidates != official or project(doc, measurements)["profiles"] != {
+        k: v for k, v in leaders["profiles"].items() if v["profile"]["dtype"] in ("float32", "float64")
+    }:
         raise ValueError("Local fixture disagrees with the v1 generator")
     for key, entry in leaders["profiles"].items():
         fast = select(leaders, "fastest", profile_id=key)
