@@ -1,5 +1,7 @@
 """Fixed-width NumPy representations. No Python objects in coefficient arrays."""
+from collections.abc import Mapping
 from operator import index
+import re
 import struct
 
 import numpy as np
@@ -18,28 +20,89 @@ def _coordinates(d):
     return np.dtype([(f"c{i}", np.uint32) for i in range(d)], align=True)
 
 
-def _modulus(p, polynomial, limit):
+_POWER = r"(?:(?:\^|\*\*)([0-9]+))?"
+_TERM = re.compile(r"([+-]?)(?:([0-9]+)(?:\*?([A-Za-z])" + _POWER + r")?|([A-Za-z])" + _POWER + ")")
+_FORMS = ("Give the modulus as a string such as 'x^2 + x + 1' or as a mapping from exponents "
+          "to coefficients such as {2: 1, 1: 1, 0: 1}")
+
+
+def _parse(text, p):
+    """Exponent to coefficient for a polynomial such as 'x^3 + 2*x - 1' over Z/p."""
+    if re.search(r"[0-9]\s+[0-9]", text):
+        raise ValueError(f"Cannot parse polynomial {text!r}")
+    s = re.sub(r"\s+", "", text)
+    terms, variable, pos = {}, None, 0
+    while pos < len(s):
+        m = _TERM.match(s, pos)
+        if not m or m.end() == pos or (pos and not m[1]):
+            raise ValueError(f"Cannot parse polynomial {text!r}. {_FORMS}")
+        sign, digits, name1, power1, name2, power2 = m.groups()
+        name, power = name1 or name2, power1 or power2
+        if name:
+            if variable not in (None, name):
+                raise ValueError("Write the polynomial in a single variable")
+            variable = name
+        c = int(digits) if digits else 1
+        e = int(power) if power else (1 if name else 0)
+        if c >= p:
+            raise ValueError("Polynomial coefficients must be canonical residues")
+        if e in terms:
+            raise ValueError(f"Repeated exponent {e} in polynomial {text!r}")
+        terms[e] = -c % p if sign == "-" else c
+        pos = m.end()
+    if not terms:
+        raise ValueError("Empty polynomial")
+    return terms
+
+
+def _polynomial(p, modulus):
+    """Coefficients from the constant term up, from a string or an exponent mapping."""
+    if isinstance(modulus, str):
+        terms = _parse(modulus, p)
+    elif isinstance(modulus, Mapping):
+        terms = {}
+        for e, c in modulus.items():
+            if isinstance(e, bool) or isinstance(c, bool):
+                raise TypeError("Expected integer exponents and coefficients")
+            e, c = index(e), index(c)
+            if e < 0:
+                raise ValueError("Expected nonnegative exponents")
+            if not 0 <= c < p:
+                raise ValueError("Polynomial coefficients must be canonical residues")
+            terms[e] = c
+    else:
+        raise TypeError(f"{_FORMS}. Coefficient lists are ambiguous about their order")
+    degree = max((e for e, c in terms.items() if c), default=0)
+    if not 1 <= degree <= 12 or terms[degree] != 1:
+        raise ValueError("Expected a monic polynomial of degree 1 through 12")
+    return tuple(terms.get(i, 0) for i in range(degree + 1))
+
+
+def _modulus(p, modulus, limit):
+    if isinstance(p, bool):
+        raise TypeError("Expected an integer modulus")
     p = index(p)
-    poly = tuple(index(x) for x in polynomial)
-    if not 2 <= p <= limit or not 2 <= len(poly) <= 13 or poly[-1] != 1:
-        raise ValueError("Expected a valid modulus and a monic polynomial of degree 1 through 12")
-    if any(x < 0 or x >= p for x in poly):
-        raise ValueError("Polynomial coefficients must be canonical residues")
+    if not 2 <= p <= limit:
+        raise ValueError(f"Expected a modulus from 2 through {limit}")
+    poly = (0, 1) if modulus is None else _polynomial(p, modulus)
     return _coordinates(len(poly)-1), struct.pack(f"={len(poly)+1}I", p, *poly)
 
 
-def GF(p, polynomial=None):
-    """Prime or extension field. List the monic modulus constant term first.
+def GF(p, modulus=None):
+    """The prime field Z/p, or its extension Z/p[x]/(modulus).
 
-    The fastCD core checks primality and irreducibility at binding time.
+    Give the monic modulus as a string, GF(3, "x^2 + 1"), or as a mapping
+    from exponents to coefficients, GF(3, {2: 1, 0: 1}). Element fields
+    c0, c1, ... hold the coefficients of 1, x, x^2, ... The fastCD core
+    checks primality and irreducibility at binding time.
     """
-    base, params = _modulus(p, (0, 1) if polynomial is None else polynomial, 2**31-1)
+    base, params = _modulus(p, modulus, 2**31-1)
     return _tag(base, "gf32", params)
 
 
-def Zmod(n, polynomial=None):
-    """Integers modulo n, optionally extended by a monic polynomial quotient."""
-    base, params = _modulus(n, (0, 1) if polynomial is None else polynomial, 2**32-1)
+def Zmod(n, modulus=None):
+    """Integers modulo n, optionally the quotient Z/n[x]/(modulus), modulus as for GF."""
+    base, params = _modulus(n, modulus, 2**32-1)
     return _tag(base, "mod32", params)
 
 

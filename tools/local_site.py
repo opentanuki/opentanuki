@@ -1,11 +1,12 @@
 """Build and serve a single API v1 fixture on the loopback interface."""
 import argparse
 from base64 import b64encode
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import gzip
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
+import itertools
 import json
 import os
 from pathlib import Path
@@ -98,10 +99,63 @@ def digest(raw):
     return sha256(raw).hexdigest()
 
 
-def sign(key, descriptor):
-    payload = encode(descriptor)
+def sign(key, document):
+    """The v1 signature envelope over the exact bytes of a JSON document."""
+    payload = encode(document)
     return dict(key_id="local", payload=b64encode(payload).decode(),
                 signature=b64encode(key.sign(payload)).decode())
+
+
+def expiry(days=30):
+    return (datetime.now(timezone.utc) + timedelta(days=days)).isoformat()
+
+
+def stability(candidates, rows):
+    """Rank a map's kernels by error, keyed by kernel and dtype, on every CPU.
+
+    One ranking per specialization, dtype, layout, workload and error
+    metric. A kernel's score is its largest observed maximum over all of
+    its runs on any platform. An undefined error disqualifies the kernel.
+    """
+    index = {k["id"]: (impl, k) for impl in candidates["implementations"] for k in impl["kernels"]}
+    groups = {}
+    for row in rows:
+        s = row.get("stability")
+        if not s:
+            continue
+        impl, k = index[row["kernel"]]
+        profile = {f: row[f] for f in ("instance", "dtype", "layout", "workload")}
+        profile.update(metric=s["metric"], normalization=s["normalization"])
+        profile.update({f: impl[f] for f in ("domain", "basis", "input_dimensions", "output_dimension",
+                                             "conditions")})
+        key = digest(encode(profile))
+        entries = groups.setdefault(key, (profile, {}))[1]
+        e = entries.setdefault(k["id"], dict(
+            algorithm=impl["algorithm"], circuit=impl["circuit"], implementation=impl["id"], kernel=k["id"],
+            backend=k["backend"], fused_multiply_add=k["fused_multiply_add"], score=0.0, mean=0.0,
+            samples=0, undefined=0, benchmarks=[], guarantees=[]))
+        if s["maximum"] is None or s["undefined"]:
+            e["undefined"] += s["undefined"] or 1
+        else:
+            e["score"] = max(e["score"], s["maximum"])
+        e["mean"] = None if e["mean"] is None or s["mean"] is None else max(e["mean"], s["mean"])
+        e["samples"] += s["samples"]
+        e["benchmarks"] = sorted(set(e["benchmarks"]) | {row["benchmark"]})
+        e["guarantees"] += [g for g in row.get("guarantees", []) if g not in e["guarantees"]]
+    return {key: dict(profile=profile, ranking=sorted((e for e in entries.values() if not e["undefined"]),
+                                                      key=lambda e: (e["score"], e["kernel"])))
+            for key, (profile, entries) in groups.items()}
+
+
+def leaders(candidates, rows, project, sequence=1, expires=None):
+    """Timing winners per CPU profile and stability rankings on every CPU."""
+    board = project(candidates, rows)
+    for key, entry in list(board["profiles"].items()):
+        entry["leaders"].pop("most_accurate", None)
+        if not entry["leaders"]:
+            del board["profiles"][key]
+    board.update(stability=stability(candidates, rows), sequence=sequence, expires=expires or expiry())
+    return board
 
 
 def documents(build_result, url, key):
@@ -183,7 +237,7 @@ def documents(build_result, url, key):
         path = f"maps/{map_id}/"
         files[path+"kernels.json"] = candidates
         files[path+"performance.json"] = performance
-        files[path+"leaders.json"] = project(candidates, data)
+        files[path+"leaders.json"] = leaders(candidates, data, project)
     uid = uuid.uuid4().hex
     snapshot = gzip.compress(encode(dict(update=uid, files={p: d for p, d in files.items()
                                                             if not p.endswith("/leaders.json")})), mtime=0)
@@ -193,10 +247,13 @@ def documents(build_result, url, key):
         database_revision=DATABASE, kernels_revision=REVISION, proof_graphs_revision="unused",
         publication_policy="lean-verified", statistics={"maps": {"current": len(impls), "retired": 0}},
         native_index=digest(encode([desc, typed_desc])), attestations_revision=digest(encode([])),
-        signing_keys=["local"], revocations=dict(keys=[], artifacts=[]),
+        signing_keys=["local"], revocations=dict(keys=[], artifacts=[]), sequence=1, expires=expiry(),
         trust_revision=digest(key.public_key().public_bytes_raw()),
         snapshot=dict(url=snap_path, sha256=digest(snapshot), size_bytes=len(snapshot)))
-    return {**{p: encode(d) for p, d in files.items()}, binary_path: raw, typed_path: typed, snap_path: snapshot}
+    signed = {p.replace(".json", ".signed.json"): encode(sign(key, d)) for p, d in files.items()
+              if p == "manifest.json" or p.endswith("/leaders.json")}
+    return {**{p: encode(d) for p, d in files.items()}, **signed, binary_path: raw, typed_path: typed,
+            snap_path: snapshot}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -228,21 +285,31 @@ def site(built, port=0):
     except BaseException:
         server.server_close()
         raise
-    server.config = dict(url=server.url, public_key=b64encode(key.public_key().public_bytes_raw()).decode())
+    server.key = key
+    server.keys = {"local": b64encode(key.public_key().public_bytes_raw()).decode()}
+    server.sequence = itertools.count(2)
+
+    def publish(path, document):
+        """Re-sign a manifest or leaderboard under the next rollback counter."""
+        document = dict(document, sequence=next(server.sequence))
+        server.files[path] = encode(document)
+        server.files[path.replace(".json", ".signed.json")] = encode(sign(key, document))
+    server.publish = publish
     return server
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=0)
-    parser.add_argument("--config", type=Path, default=ROOT/".local/client.json")
+    parser.add_argument("--config", type=Path, default=ROOT/".local/client.json",
+                        help="where to write the URL and the temporary public key")
     args = parser.parse_args()
     with site(build(), args.port) as server:
         server.verbose = True
         args.config.parent.mkdir(parents=True, exist_ok=True)
-        args.config.write_bytes(encode(server.config))
+        args.config.write_bytes(encode(dict(url=server.url, trusted_keys=server.keys)))
         print("Serving", server.url, flush=True)
-        print("Client configuration:", args.config.absolute(), flush=True)
+        print("Test keys:", args.config.absolute(), flush=True)
         try:
             server.serve_forever()
         except KeyboardInterrupt:

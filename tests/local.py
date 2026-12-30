@@ -1,4 +1,6 @@
 """Launch a signed loopback API for the integration suites."""
+from contextlib import contextmanager
+import copy
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -24,20 +26,41 @@ class LocalAPI(unittest.TestCase):
         cls.descriptor = f"artifacts/{cls.sha}.json"
         cls.binary = f"binaries/{cls.sha}.so"
         cls.candidates = "maps/M000001/kernels.json"
+        cls.board = "maps/M000001/leaders.json"
+        cls.signed_board = "maps/M000001/leaders.signed.json"
 
     def setUp(self):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.config = Path(tmp.name)/"config.json"
-        self.config.write_bytes(local_site.encode(self.server.config))
         self.cache = Path(tmp.name)/"cache"
-        self.client = ot.Client(self.config, cache_dir=self.cache)
+        self.state = Path(tmp.name)/"state"
+        self.client = self.new_client()
         self.server.requests.clear()
+
+    def new_client(self, **kw):
+        options = dict(trusted_keys=self.server.keys, cache_dir=self.cache, state_dir=self.state)
+        return ot.Client(self.server.url, **dict(options, **kw))
 
     def get(self, **kw):
         return ot.algorithm.get(map="quaternion-multiplication", client=self.client, **kw)
 
+    def document(self, path):
+        return json.loads(self.server.files[path])
+
+    @contextmanager
     def alter(self, path, change):
-        data = json.loads(self.server.files[path])
-        change(data)
-        return patch.dict(self.server.files, {path: local_site.encode(data)})
+        """Serve a changed document. Signed documents are re-signed with a new counter."""
+        if path == "manifest.json" or path.endswith("/leaders.json"):
+            original = self.document(path)
+            data = copy.deepcopy(original)
+            change(data)
+            self.server.publish(path, data)
+            try:
+                yield
+            finally:
+                self.server.publish(path, original)
+        else:
+            data = self.document(path)
+            change(data)
+            with patch.dict(self.server.files, {path: local_site.encode(data)}):
+                yield

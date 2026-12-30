@@ -45,6 +45,8 @@ class Coefficients(LocalAPI):
     def test_int64_exact_and_overflow(self):
         mul = self.get(dtype=np.int64)
         self.assertIsNone(mul.selection)
+        self.assertEqual(mul.kernel, "local-scalar-int64")
+        self.assertIn("exact int64 arithmetic", mul.reason)
         rng = np.random.default_rng(911)
         x, y = rng.integers(-10**9, 10**9, (2, 513, 4), dtype=np.int64)
         ref = [hamilton(a.tolist(), b.tolist()) for a,b in zip(x,y)]
@@ -82,10 +84,11 @@ class Coefficients(LocalAPI):
         rng = np.random.default_rng(474)
         x, y = rng.standard_normal((2, 4096, 4)) + 1j*rng.standard_normal((2, 4096, 4))
         expected = np.array(hamilton(x.T,y.T)).T
-        for strategy in ("default", "most-accurate", "fastest"):
+        for strategy in (None, "default", "most-stable", "most-accurate", "fastest"):
             mul = self.get(dtype=np.complex128, strategy=strategy)
             self.assertEqual(mul.dtype, np.complex128)
-            self.assertEqual(mul.selection.kernel, mul.kernel_for(4096))
+            self.assertEqual(mul.selection.kernel, mul.kernel)
+            self.assertEqual(mul.kernel_for(4096), mul.kernel)
             np.testing.assert_allclose(mul(x,y), expected, rtol=1e-14, atol=1e-14)
 
     def test_prime_fields_and_modular_rings(self):
@@ -111,7 +114,7 @@ class Coefficients(LocalAPI):
                                      (ot.GF,3,[1,0,1]), (ot.GF,2,[1,1,0,0,1,0,1,0,0,0,0,0,1]),
                                      (ot.Zmod,8,[0,0,1]), (ot.Zmod,2**32-1,[2,1,1])]:
             with self.subTest(p=p, poly=poly):
-                dtype = constructor(p,poly)
+                dtype = constructor(p, dict(enumerate(poly)))
                 mul = self.get(dtype=dtype)
                 x,y = np.empty((2, 19, 4), dtype=dtype)
                 for a in (x,y):
@@ -126,14 +129,17 @@ class Coefficients(LocalAPI):
                     mul(x,y)
 
     def test_field_context_validation(self):
-        for dt in (ot.GF(15), ot.GF(2,[1,0,1]), ot.GF(3,[0,1,1])):
+        for dt in (ot.GF(15), ot.GF(2, "x^2 + 1"), ot.GF(3, "x^2 + x")):
             with self.assertRaisesRegex(ValueError, "polynomial"):
                 self.get(dtype=dt)
-        for p, poly in [(1,None), (2**31,None), (3,[1,2]), (3,[4,0,1]), (2,[1]*14)]:
+        for p, poly in [(1,None), (2**31,None), (3,{0: 1, 1: 2}), (3,{0: 4, 2: 1}),
+                        (2,dict.fromkeys(range(14), 1))]:
             with self.assertRaises(ValueError):
                 ot.GF(p,poly)
-        with self.assertRaises(LookupError):
-            self.get(dtype=ot.GF(7),strategy="fastest")
+        for kw in ({"strategy": "fastest"}, {"max_observed_error": 0.0}, {"error_metric": "relative-l2"}):
+            with self.assertRaisesRegex(LookupError, "Exact gf32 arithmetic"):
+                self.get(dtype=ot.GF(7), **kw)
+        self.assertIsNone(self.get(dtype=ot.GF(7), strategy="most-stable").selection)
 
     def test_ring_tables(self):
         # F2 x F2. Addition is bitwise XOR and multiplication is AND.
@@ -173,7 +179,7 @@ class Coefficients(LocalAPI):
 
     def test_no_metadata_confusion(self):
         for a,b in [(ot.GF(7),ot.GF(5)), (ot.GF(7),ot.Zmod(7)), (ot.GF(7),np.uint32),
-                    (ot.GF(3,[1,0,1]), ot.GF(3,[2,1,1])), (ot.Zmod(2),ot.ring(*cyclic_tables(2))),
+                    (ot.GF(3, "x^2 + 1"), ot.GF(3, "x^2 + x + 2")), (ot.Zmod(2),ot.ring(*cyclic_tables(2))),
                     (ot.rational,np.dtype([("a","i8"),("b","i8")],align=True))]:
             mul = self.get(dtype=a)
             good, bad = np.ones(4,dtype=a), np.ones(4,dtype=b)
@@ -187,8 +193,8 @@ class Coefficients(LocalAPI):
         np.testing.assert_array_equal(f(v,v), [5,2,2,2])
 
     def test_offline_batch_and_cache(self):
-        types = [np.int64, np.complex128, ot.rational, ot.GF(7), ot.GF(2,[1,1,1]),
-                 ot.Zmod(4), ot.Zmod(8,[0,0,1]), ot.ring(*cyclic_tables(3))]
+        types = [np.int64, np.complex128, ot.rational, ot.GF(7), ot.GF(2, "x^2 + x + 1"),
+                 ot.Zmod(4), ot.Zmod(8, "x^2"), ot.ring(*cyclic_tables(3))]
         kernels = [self.get(dtype=dt) for dt in types]
         self.assertEqual(len({k.artifact for k in kernels}),1)
         self.assertNotEqual(kernels[0].artifact,self.sha)

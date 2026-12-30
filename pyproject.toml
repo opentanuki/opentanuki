@@ -4,12 +4,21 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "opentanuki"
-version = "1.0.0.dev0"
+dynamic = ["version"]
 description = "Execute signed Open TANUKI kernels on NumPy arrays"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = ["numpy>=2,<3", "cryptography>=42"]
 license = "MIT"
+classifiers = [
+    "Development Status :: 2 - Pre-Alpha",
+    "Intended Audience :: Science/Research",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: C",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Topic :: Scientific/Engineering :: Mathematics",
+]
 
 [project.optional-dependencies]
 demo = ["PyYAML>=6", "jsonschema>=4.18", "rfc8785>=0.1.4"]
@@ -17,6 +26,9 @@ demo = ["PyYAML>=6", "jsonschema>=4.18", "rfc8785>=0.1.4"]
 [tool.setuptools]
 package-dir = {"" = "python/src"}
 packages = ["opentanuki"]
+
+[tool.setuptools.dynamic]
+version = {attr = "opentanuki._version.__version__"}
 
 [tool.setuptools.package-data]
 opentanuki = ["py.typed", "*.pyi"]

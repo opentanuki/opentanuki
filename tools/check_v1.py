@@ -26,6 +26,10 @@ def check(api, database, built, files):
         return contract.check(kind, json.loads(files[path]))
 
     manifest = read("manifest", "manifest.json")
+    for path in ["manifest.json"] + [p for p in files if p.endswith("/leaders.json")]:
+        signed = json.loads(files[path.replace(".json", ".signed.json")])
+        if b64decode(signed["payload"]) != files[path]:
+            raise ValueError(f"Signed copy of {path} differs")
     index = read("index", "index/maps.json")
     read("directory", "index.json")
     contract.check("snapshot", json.loads(gzip.decompress(files[manifest["snapshot"]["url"]])))
@@ -45,7 +49,8 @@ def check(api, database, built, files):
         choices = read("candidates", base+"kernels.json")
         results = read("performance", base+"performance.json")
         board = read("leaders", base+"leaders.json")
-        if board != project(choices, results["measurements"]):
+        if board != local_site.leaders(choices, results["measurements"], project, board["sequence"],
+                                       board["expires"]):
             raise ValueError(f"Inconsistent leaderboard for {mid}")
         for impl in choices["implementations"]:
             if not impl["id"].startswith("local-"):
@@ -80,14 +85,14 @@ def check(api, database, built, files):
     native.rows["M000001"] = [r for r in perf["measurements"] if r["artifact"] == sha]
     candidates, measurements = native.for_map(live["M000001"], live)
     official = [i for i in doc["implementations"] if not i["id"].startswith("local-")]
-    if candidates != official or project(doc, measurements)["profiles"] != {
+    if candidates != official or local_site.leaders(doc, measurements, project)["profiles"] != {
         k: v for k, v in leaders["profiles"].items() if v["profile"]["dtype"] in ("float32", "float64")
     }:
         raise ValueError("Local fixture disagrees with the v1 generator")
     for key, entry in leaders["profiles"].items():
-        fast = select(leaders, "fastest", profile_id=key)
-        accurate = select(leaders, "most-accurate", profile_id=key, metric="relative-l2", normalization="l2")
-        print(entry["profile"]["dtype"], "fastest", fast["kernel"], "most accurate", accurate["kernel"])
+        print(entry["profile"]["dtype"], "fastest on this CPU", select(leaders, "fastest", profile_id=key)["kernel"])
+    for entry in leaders["stability"].values():
+        print(entry["profile"]["dtype"], "most stable on every CPU", entry["ranking"][0]["kernel"])
     print(f"v1 schemas and generator match. Read {len(paths)} database records for M000001.")
 
 

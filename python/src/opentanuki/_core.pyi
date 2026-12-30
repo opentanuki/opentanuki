@@ -3,6 +3,10 @@ import numpy as np
 from ._leaders import Selection
 
 class Kernel:
+    """One bound kernel. Every call runs exactly self.kernel."""
+    kernel: Final[str]
+    backend: Final[str]
+    reason: Final[str]
     selection: Final[Selection | None]
     map: Final[str]
     implementation: Final[str]

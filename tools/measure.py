@@ -55,7 +55,9 @@ def benchmark(records, backends, sha, raw, *, complex_only=False):
                         fn = _core.bind(file, record["family"], record["id"], record["algorithm"],
                                         record["circuit"], tuple(record["input_dimensions"]),
                                         record["output_dimension"], dt.itemsize, slot, ids,
-                                        record["symbols"][dt.name], sha, "local-benchmark", None, *extra)
+                                        record["symbols"][dt.name], sha, "local-benchmark", None,
+                                        "local benchmark", record["variants"][b].get("fused_multiply_add", False),
+                                        *extra)
                     except RuntimeError as exc:
                         if "unavailable on this CPU" in str(exc):
                             continue

@@ -21,10 +21,11 @@ typedef struct {
     const ot_coeff_v1 *ops;
     void *context;
     int elementwise;
-    int (*select)(size_t, size_t, size_t);
-    PyObject *algorithm, *artifact, *update, *selection;
-    const char *implementation, *circuit, *map;
+    PyObject *algorithm, *artifact, *update, *selection, *reason;
+    const char *implementation, *circuit, *map, *kernel, *backend_name;
 } Kernel;
+
+static const char *const backend_names[] = {"auto", "scalar", "sse2", "avx2", "avx512", "neon"};
 
 static void release(Kernel *k) {
     if (k->context) k->ops->destroy(k->context);
@@ -35,6 +36,7 @@ static void release(Kernel *k) {
     Py_XDECREF(k->artifact);
     Py_XDECREF(k->update);
     Py_XDECREF(k->selection);
+    Py_XDECREF(k->reason);
     Py_TYPE(k)->tp_free((PyObject *)k);
 }
 
@@ -62,7 +64,13 @@ static int compatible(Kernel *k, PyArrayObject *a) {
 }
 
 static PyArrayObject *array_arg(PyObject *obj, Kernel *k, size_t width, PyArrayObject *first) {
-    if (!PyArray_Check(obj) || !compatible(k, (PyArrayObject *)obj)) {
+    /* Subclasses such as masked arrays carry semantics that the kernel ignores. */
+    if (PyArray_Check(obj) && !PyArray_CheckExact(obj)) {
+        PyErr_Format(PyExc_TypeError, "Expected a numpy.ndarray, not the subclass %.200s. Kernels "
+                     "ignore masks and other subclass semantics", Py_TYPE(obj)->tp_name);
+        return NULL;
+    }
+    if (!PyArray_CheckExact(obj) || !compatible(k, (PyArrayObject *)obj)) {
         PyErr_SetString(PyExc_TypeError, "Expected a NumPy array of the bound native dtype");
         return NULL;
     }
@@ -154,14 +162,16 @@ static PyObject *evaluate(Kernel *k, PyObject *args, PyObject *kw) {
     return (PyObject *)result;
 }
 
+/* Every binding runs one fixed kernel, whatever the batch size. */
 static PyObject *kernel_for(Kernel *k, PyObject *batch) {
-    size_t count = PyLong_AsSize_t(batch);
+    PyLong_AsSize_t(batch);
     if (PyErr_Occurred()) return NULL;
-    int b = k->backend;
-    if (b == OT_AUTO) b = k->select(k->index, count, k->type == NPY_FLOAT ? 4 : 8);
-    if (b < OT_SCALAR || b > OT_NEON || !k->info->kernels[b])
-        return PyErr_Format(PyExc_RuntimeError, "No eligible native kernel");
-    return PyUnicode_FromString(k->info->kernels[b]);
+    return PyUnicode_FromString(k->kernel);
+}
+
+static PyObject *repr(Kernel *k) {
+    return PyUnicode_FromFormat("<opentanuki.Kernel %s %s (%s) %S>", k->map, k->kernel,
+                                k->backend_name, (PyObject *)k->dtype);
 }
 
 static PyObject *get_dtype(Kernel *k, void *unused) {
@@ -170,6 +180,9 @@ static PyObject *get_dtype(Kernel *k, void *unused) {
 
 static PyMemberDef members[] = {
     {"implementation", T_STRING, offsetof(Kernel, implementation), READONLY, NULL},
+    {"kernel", T_STRING, offsetof(Kernel, kernel), READONLY, "ID of the kernel that every call runs."},
+    {"backend", T_STRING, offsetof(Kernel, backend_name), READONLY, NULL},
+    {"reason", T_OBJECT_EX, offsetof(Kernel, reason), READONLY, "Why this kernel was chosen."},
     {"circuit", T_STRING, offsetof(Kernel, circuit), READONLY, NULL},
     {"map", T_STRING, offsetof(Kernel, map), READONLY, NULL},
     {"algorithm", T_OBJECT_EX, offsetof(Kernel, algorithm), READONLY, NULL},
@@ -182,7 +195,7 @@ static PyGetSetDef properties[] = {
     {"dtype", (getter)get_dtype, NULL, NULL, NULL}, {NULL}
 };
 static PyMethodDef methods[] = {
-    {"kernel_for", (PyCFunction)kernel_for, METH_O, "Return the kernel ID for a row count."},
+    {"kernel_for", (PyCFunction)kernel_for, METH_O, "Return the kernel ID for a row count (always kernel)."},
     {NULL}
 };
 static PyTypeObject KernelType = {
@@ -191,6 +204,7 @@ static PyTypeObject KernelType = {
     .tp_basicsize = sizeof(Kernel),
     .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_DISALLOW_INSTANTIATION,
     .tp_call = (ternaryfunc)evaluate,
+    .tp_repr = (reprfunc)repr,
     .tp_dealloc = (destructor)release,
     .tp_methods = methods, .tp_members = members, .tp_getset = properties
 };
@@ -201,24 +215,26 @@ static int matching(const char *a, const char *b) {
 
 /* Legacy real exports carry typed function symbols, but the generic row
    entry handles all arities. Coefficient exports name immutable descriptors
-   whose context and dtype are fixed at bind time. */
+   whose context and dtype are fixed at bind time. A binding names one
+   backend explicitly. Native auto dispatch could substitute another kernel,
+   so it is refused. */
 static PyObject *bind_library(PyObject *module, PyObject *args) {
-    PyObject *file, *dims, *ids, *selection;
+    PyObject *file, *dims, *ids, *selection, *reason;
     const char *map, *id, *algorithm, *circuit, *symbol, *sha, *update;
     Py_ssize_t width;
-    int bytes, backend;
+    int bytes, backend, fma;
     PyArray_Descr *dtype = NULL;
     const char *kind = NULL, *params = NULL;
     Py_ssize_t len = 0;
-    if (!PyArg_ParseTuple(args, "OssssO!niiO!sssO|O!sy#", &file, &map, &id, &algorithm, &circuit,
+    if (!PyArg_ParseTuple(args, "OssssO!niiO!sssOUp|O!sy#", &file, &map, &id, &algorithm, &circuit,
                           &PyTuple_Type, &dims, &width, &bytes, &backend, &PyTuple_Type, &ids,
-                          &symbol, &sha, &update, &selection, &PyArrayDescr_Type, &dtype,
-                          &kind, &params, &len)) return NULL;
+                          &symbol, &sha, &update, &selection, &reason, &fma, &PyArrayDescr_Type,
+                          &dtype, &kind, &params, &len)) return NULL;
     if (dtype && (!kind || !params || PyDataType_REFCHK(dtype) || !PyDataType_ISLEGACY(dtype) ||
                   PyDataType_ELSIZE(dtype) != bytes || PyDataType_ALIGNMENT(dtype) < 4 ||
                   backend != OT_SCALAR || strncmp(symbol, "ot_coeff_v1_", 12)))
         return PyErr_Format(PyExc_TypeError, "Invalid coefficient binding");
-    if (width <= 0 || (!dtype && bytes != 4 && bytes != 8) || backend < 0 || backend > OT_NEON ||
+    if (width <= 0 || (!dtype && bytes != 4 && bytes != 8) || backend < OT_SCALAR || backend > OT_NEON ||
         PyTuple_GET_SIZE(ids) != OT_NEON + 1)
         return PyErr_Format(PyExc_ValueError, "Invalid binding parameters");
 
@@ -263,8 +279,7 @@ static PyObject *bind_library(PyObject *module, PyObject *args) {
         size_t (*count)(void) = dlsym(k->handle, "ot_implementation_count");
         const ot_implementation_info *(*at)(size_t) = dlsym(k->handle, "ot_implementation_at");
         int (*available)(size_t, int) = dlsym(k->handle, "ot_implementation_available");
-        k->select = dlsym(k->handle, "ot_implementation_select");
-        if (!count || !at || !available || !k->select || !dlsym(k->handle, symbol)) goto mismatch;
+        if (!count || !at || !available || !dlsym(k->handle, symbol)) goto mismatch;
         size_t total = count();
         for (size_t i = 0; i < total; ++i) {
             const ot_implementation_info *row = at(i);
@@ -294,14 +309,17 @@ static PyObject *bind_library(PyObject *module, PyObject *args) {
         Py_ssize_t w = PyLong_AsSsize_t(PyTuple_GET_ITEM(dims, i));
         if (w <= 0 || (size_t)w != info->input_dimensions[i]) goto mismatch;
     }
-    for (int b = OT_SCALAR; b <= OT_NEON; ++b) {
-        if (backend && backend != b) continue;
-        PyObject *expected = PyTuple_GET_ITEM(ids, b);
-        if (!backend && b != OT_SCALAR && !info->kernels[b] && expected == Py_None) continue;
-        if (!PyUnicode_Check(expected) || !matching(info->kernels[b], PyUnicode_AsUTF8(expected)))
-            goto mismatch;
+    PyObject *expected = PyTuple_GET_ITEM(ids, backend);
+    if (!PyUnicode_Check(expected) || !matching(info->kernels[backend], PyUnicode_AsUTF8(expected)))
+        goto mismatch;
+    /* Fused multiply-add changes rounding, so it must match the catalogue. */
+    if (!info->fused_multiply_add[backend] != !fma) {
+        PyErr_SetString(PyExc_ValueError, "Native fused multiply-add flag differs from the catalogue");
+        goto fail;
     }
     k->backend = backend;
+    k->kernel = info->kernels[backend];
+    k->backend_name = backend_names[backend];
     k->implementation = info->id;
     k->circuit = info->circuit;
     k->map = info->map;
@@ -309,6 +327,7 @@ static PyObject *bind_library(PyObject *module, PyObject *args) {
     k->artifact = PyUnicode_FromString(sha);
     k->update = PyUnicode_FromString(update);
     k->selection = Py_NewRef(selection);
+    k->reason = Py_NewRef(reason);
     if (!k->algorithm || !k->artifact || !k->update) goto fail;
     return (PyObject *)k;
 mismatch:
