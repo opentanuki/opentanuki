@@ -94,8 +94,26 @@ print(multiply.reason)                    # Why it was chosen
 print(multiply.selection)                 # The measurement behind the choice
 ```
 
-The map can be named by its slug, as here, or by its identifier `M000001`. With
-no strategy, the binding runs the kernel with the lowest maximum observed error
+The map can be named by its slug, as here, or by its identifier `M000001`.
+You can also start with an algorithm, a circuit, or a kernel. For example,
+these calls narrow the choice to the eleven-product quaternion algorithm,
+one circuit for it, and one scalar kernel of that circuit, respectively.
+
+```python
+method = ot.algorithm.get(algorithm="A000006")
+program = ot.algorithm.get(circuit="C000007")
+scalar = ot.algorithm.get(kernel="K000031")
+```
+
+Algorithms and circuits accept an identifier or a canonical slug. A kernel
+takes its identifier. Each selector works alone, and when you combine them
+the chosen kernel must match every selector. For instance,
+`ot.algorithm.get(circuit="C000007", strategy="fastest")` ranks only kernels
+of that circuit. An explicit kernel bypasses ranking. If the selectors
+conflict or no eligible build exists, the call raises `LookupError`.
+Catalogue entries can exist before a runnable implementation is available.
+
+With no explicit kernel or strategy, the binding runs the kernel with the lowest maximum observed error
 among those your computer can run, and `strategy="fastest"` runs the one with
 the lowest median time measured on your CPU model:
 

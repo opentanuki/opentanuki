@@ -158,6 +158,29 @@ def leaders(candidates, rows, project, sequence=1, expires=None):
     return board
 
 
+def selector_records(files, records):
+    """Publish the catalogue links needed for standalone selector lookups."""
+    for kind in ("algorithms", "circuits", "kernels"):
+        path = f"index/{kind}.json"
+        files["index.json"]["collections"][kind] = path
+        files[path] = dict(collection=kind, ids={}, slugs={}, aliases={})
+
+    def add(kind, identifier, name, **fields):
+        index = files[f"index/{kind}.json"]
+        index["ids"][identifier] = dict(collection=kind, name=name)
+        if "slug" in fields:
+            index["slugs"][fields["slug"]] = identifier
+        files[f"{kind}/{identifier}.json"] = dict(id=identifier, name=name, **fields)
+
+    for r in records:
+        add("algorithms", r["algorithm"], r["name"], slug=r["algorithm_slug"], map=r["map"])
+        add("circuits", r["circuit"], r["name"], slug=r["family"] + "-" + r["slug"],
+            algorithm=r["algorithm"])
+        for backend, variant in r["variants"].items():
+            add("kernels", variant["kernel"], r["name"] + " " + backend,
+                circuit=r["circuit"], implementation=r["id"])
+
+
 def documents(build_result, url, key):
     """Only serve the v1 documents needed to resolve the quaternion kernel."""
     api = Path(os.environ.get("OPENTANUKI_API", ROOT.parent / "api")).resolve()
@@ -228,6 +251,7 @@ def documents(build_result, url, key):
         f"artifacts/{sha}.json": sign(key, desc),
         f"artifacts/{typed_sha}.json": sign(key, typed_desc),
     }
+    selector_records(files, records)
     for map_id, choices in impls.items():
         candidates = dict(map=map_id, revision=1, implementations=choices)
         data = rows if map_id == mid else []

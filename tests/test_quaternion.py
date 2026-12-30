@@ -78,6 +78,75 @@ class Quaternion(LocalAPI):
                         np.testing.assert_allclose(out, reference(x, y), atol=tol, rtol=tol)
                         np.testing.assert_array_equal(mul(x, y), out)
 
+    def test_standalone_selectors(self):
+        x, y = np.random.default_rng(88).standard_normal((2, 17, 4))
+        for kw in (dict(algorithm="A000006"), dict(circuit="C000007"), dict(kernel="K000031"),
+                   dict(algorithm="quaternion-multiplication-eleven-products"),
+                   dict(circuit="quaternion-multiplication-11-products"),
+                   dict(map="M000001", algorithm="A000006", circuit="C000007", kernel="K000031")):
+            with self.subTest(kw=kw):
+                mul = ot.algorithm.get(client=self.client, backend="scalar", **kw)
+                self.assertEqual((mul.map, mul.algorithm, mul.circuit, mul.kernel),
+                                 ("quaternion-multiplication", "A000006", "C000007", "K000031"))
+                self.assertEqual(mul.selection is None, "kernel" in kw)
+                np.testing.assert_allclose(mul(x, y), reference(x, y), atol=3e-14)
+
+    def test_rank_within_selector(self):
+        # Exercise both the global winner and a restricted set excluding it.
+        rows = self.document("maps/M000001/performance.json")["measurements"]
+        for impl in self.document(self.candidates)["implementations"][:2]:
+            ids = {k["id"] for k in impl["kernels"] if k["artifacts"]}
+            for key in ("algorithm", "circuit"):
+                kw = {key: impl[key]}
+                with self.subTest(kw=kw):
+                    best = next(e for e in self.ranking("float64") if e["kernel"] in ids)
+                    stable = ot.algorithm.get(client=self.client, **kw)
+                    self.assertEqual(stable.kernel, best["kernel"])
+                    self.assertIn(impl[key], stable.reason)
+                    fastest = min((row for row in rows if row["kernel"] in ids and row["dtype"] == "float64"),
+                                  key=lambda r: (r["timing"]["median_ns_per_element"], r["kernel"]))
+                    fast = ot.algorithm.get(client=self.client, strategy="fastest", batch_size=4096, **kw)
+                    self.assertEqual(fast.kernel, fastest["kernel"])
+        self.assertNotIn("/v1/index/circuits.json", self.server.requests)
+        self.assertNotIn("/v1/index/algorithms.json", self.server.requests)
+
+    def test_selector_exact_arithmetic(self):
+        mul = ot.algorithm.get(client=self.client, circuit="C000010", dtype=np.int64)
+        self.assertEqual(mul.algorithm, "A000009")
+        _, i, j, k = np.eye(4, dtype=np.int64)
+        np.testing.assert_array_equal(mul(i, j), k)
+        with self.assertRaisesRegex(LookupError, "C000007"):
+            ot.algorithm.get(client=self.client, circuit="C000007", dtype=np.int64)
+
+    def test_sibling_circuit_is_not_a_substitute(self):
+        # A new circuit of a runnable algorithm can precede its first build.
+        sibling = dict(id="C999999", algorithm="A000006", slug="another-eleven-product-circuit")
+        with patch.dict(self.server.files, {"circuits/C999999.json": local_site.encode(sibling)}):
+            with self.assertRaisesRegex(LookupError, "C999999"):
+                ot.algorithm.get(client=self.client, circuit="C999999")
+            with self.assertRaisesRegex(LookupError, "C999999"):
+                self.get(circuit="C999999", kernel="K000031")
+        self.assertNotIn("/v1/"+self.binary, self.server.requests)
+
+    def test_selectors_never_fall_back(self):
+        for kw in (dict(algorithm="A000009", circuit="C000007"),
+                   dict(map="group-multiplication", algorithm="A000006"),
+                   dict(algorithm="A000009", kernel="K000031"),
+                   dict(circuit="C000007", kernel="K000046"),
+                   dict(algorithm="A999999"), dict(circuit="no-such-circuit"), dict(kernel="K999999")):
+            with self.subTest(kw=kw), self.assertRaises(LookupError):
+                ot.algorithm.get(client=self.client, **kw)
+        with self.alter("circuits/C000007.json", lambda d: d.update(_meta={"retired": {}})):
+            with self.assertRaisesRegex(LookupError, "Retired"):
+                self.get(circuit="C000007")
+        with self.alter("circuits/C000007.json", lambda d: d.update(algorithm="../A000006")):
+            with self.assertRaisesRegex(ot.VerificationError, "Invalid algorithm"):
+                self.get(circuit="C000007")
+        with self.alter("algorithms/A000006.json", lambda d: d.update(id="A000009")):
+            with self.assertRaisesRegex(ot.VerificationError, "Wrong algorithm"):
+                self.get(algorithm="A000006")
+        self.assertNotIn("/v1/"+self.binary, self.server.requests)
+
     def test_explicit_kernel(self):
         mul = self.get(kernel="K000031")
         self.assertEqual(mul.kernel_for(1024), "K000031")
@@ -367,15 +436,24 @@ class Quaternion(LocalAPI):
 
     def test_fastest_ranks_measurements_when_the_winner_cannot_run(self):
         winner = self.get(strategy="fastest")
+        # On some CPUs the winner already needs only scalar or SSE2. In
+        # that case request the other circuit so the winner is excluded.
+        allowed = {"K000031", "K000032", "K000046", "K000047"}
+        filters = {}
+        if winner.kernel in allowed:
+            if winner.circuit == "C000007":
+                filters, allowed = {"circuit": "C000010"}, {"K000046", "K000047"}
+            else:
+                filters, allowed = {"circuit": "C000007"}, {"K000031", "K000032"}
         with patch.object(_leaders, "host_features", return_value=frozenset({"sse2"})):
-            mul = self.get(strategy="fastest")
+            mul = self.get(strategy="fastest", **filters)
         rows = self.document("maps/M000001/performance.json")["measurements"]
         timed = sorted((r["timing"]["median_ns_per_element"], r["kernel"]) for r in rows
-                       if r["dtype"] == "float64" and r["kernel"] in ("K000031", "K000032", "K000046", "K000047"))
+                       if r["dtype"] == "float64" and r["kernel"] in allowed)
         self.assertEqual(mul.kernel, timed[0][1])
         self.assertEqual(mul.selection.source, "measurements")
         self.assertEqual(mul.selection.score, timed[0][0])
-        if winner.backend not in ("scalar", "sse2"):
+        if winner.backend in ("avx2", "avx512"):
             self.assertIn((winner.kernel, "CPU lacks avx2, fma" if winner.backend == "avx2"
                            else "CPU lacks avx2, avx512f"), mul.selection.skipped)
         self.assertIn("/v1/maps/M000001/performance.json", self.server.requests)

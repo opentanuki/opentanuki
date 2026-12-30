@@ -186,6 +186,11 @@ class Arguments(unittest.TestCase):
         return ot.algorithm.get(**dict(dict(map="quaternion-multiplication"), **kw))
 
     def test_types(self):
+        with self.assertRaisesRegex(TypeError, "map=.*algorithm=.*circuit=.*kernel="):
+            ot.algorithm.get()
+        for kw in (dict(algorithm=1), dict(circuit=[]), dict(algorithm=""), dict(circuit="")):
+            with self.subTest(kw=kw), self.assertRaises(TypeError):
+                ot.algorithm.get(**kw)
         for kw in (dict(map=1), dict(map=""), dict(map=None), dict(strategy=1), dict(backend=b"scalar"),
                    dict(kernel=31), dict(profile_id=3), dict(error_metric=["relative-l2"]),
                    dict(normalization=2), dict(batch_size=True), dict(batch_size=4096.0),

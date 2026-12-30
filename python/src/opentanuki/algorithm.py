@@ -37,8 +37,8 @@ def _default_client():
         return _default
 
 
-def _text(name, value, required=False):
-    if value is None and not required:
+def _text(name, value):
+    if value is None:
         return
     if not isinstance(value, str) or not value:
         raise TypeError(f"Expected {name} as a nonempty string, not {type(value).__name__}")
@@ -93,7 +93,39 @@ def _artifact_problem(a, kind):
     return libc_problem(a)
 
 
-def _options(impls, kind, kernel, backend):
+def _resolve(client, update, mapping, algorithm, circuit, kernel):
+    """Follow catalogue links to the map, retaining the IDs as binding constraints."""
+    parent = owner = None
+    if mapping is None and algorithm is None and circuit is None:
+        record = client._record("kernel", kernel, update)
+        circuit = record.get("circuit")
+        require(isinstance(circuit, str) and re.fullmatch("C[0-9]{6,}", circuit),
+                f"Invalid circuit for {kernel}")
+    if circuit is not None:
+        record = client._record("circuit", circuit, update)
+        circuit = record["id"]
+        parent = record.get("algorithm")
+        require(isinstance(parent, str) and re.fullmatch("A[0-9]{6,}", parent),
+                f"Invalid algorithm for {circuit}")
+        if algorithm is None:
+            algorithm = parent
+    if algorithm is not None:
+        record = client._record("algorithm", algorithm, update)
+        algorithm = record["id"]
+        if parent is not None and algorithm != parent:
+            raise LookupError(f"Circuit {circuit} belongs to {parent}, not {algorithm}")
+        owner = record.get("map")
+        require(isinstance(owner, str) and re.fullmatch("M[0-9]{6,}", owner),
+                f"Invalid map for {algorithm}")
+        if mapping is None:
+            mapping = owner
+    mid, slug = client._map(mapping, update)
+    if owner is not None and mid != owner:
+        raise LookupError(f"Algorithm {algorithm} belongs to {owner}, not {mid}")
+    return mid, slug, algorithm, circuit
+
+
+def _options(impls, kind, kernel, backend, algorithm, circuit):
     """Kernels this computer can run, with their usable builds, and reasons for the rest."""
     runnable, rejected, seen = {}, {}, set()
     for impl in impls:
@@ -102,6 +134,12 @@ def _options(impls, kind, kernel, backend):
             require(kid not in seen, f"Duplicate kernel {kid} in candidates")
             seen.add(kid)
             if kernel is not None and kid != kernel:
+                continue
+            if algorithm is not None and impl["algorithm"] != algorithm:
+                rejected[kid] = f"excluded by algorithm={algorithm!r}"
+                continue
+            if circuit is not None and impl["circuit"] != circuit:
+                rejected[kid] = f"excluded by circuit={circuit!r}"
                 continue
             if backend is not None and k["backend"] != backend:
                 rejected[kid] = f"excluded by backend={backend!r}"
@@ -161,10 +199,15 @@ def _met(tolerances):
     return "".join(f", {name}={value:g}" for name, value in tolerances.items())
 
 
-def get(*, map, strategy=None, dtype=np.float64, client=None, backend=None, kernel=None,
+def get(*, map=None, algorithm=None, circuit=None, strategy=None, dtype=np.float64, client=None,
+        backend=None, kernel=None,
         batch_size=None, profile_id=None, error_metric=None, normalization=None,
         max_mean_error=None, max_observed_error=None, max_proven_error=None):
-    """Select one kernel for map and return a callable that runs exactly it.
+    """Select one kernel and return a callable that runs exactly it.
+
+    Pass a map, algorithm or circuit by ID or canonical slug, or a kernel
+    by ID. Each can stand alone. Combined selectors must agree. Ranking
+    considers only kernels that match every selector.
 
     With no strategy, run the kernel measured to be the most stable for this
     map: the lowest maximum observed error (relative-l2, normalization l2
@@ -190,8 +233,10 @@ def get(*, map, strategy=None, dtype=np.float64, client=None, backend=None, kern
     (not subclasses) with identical batch axes. Use out= for a disjoint,
     preallocated output.
     """
-    _text("map", map, required=True)
-    for name, value in (("strategy", strategy), ("backend", backend), ("kernel", kernel),
+    if map is None and algorithm is None and circuit is None and kernel is None:
+        raise TypeError("Pass at least one of map=, algorithm=, circuit= or kernel=")
+    for name, value in (("map", map), ("algorithm", algorithm), ("circuit", circuit),
+                        ("strategy", strategy), ("backend", backend), ("kernel", kernel),
                         ("profile_id", profile_id), ("error_metric", error_metric),
                         ("normalization", normalization)):
         _text(name, value)
@@ -235,7 +280,7 @@ def get(*, map, strategy=None, dtype=np.float64, client=None, backend=None, kern
         client = _default_client()
 
     manifest = client._manifest()
-    mid, slug = client._map(map, manifest["update"])
+    mid, slug, algorithm, circuit = _resolve(client, manifest["update"], map, algorithm, circuit, kernel)
     doc = client._json(f"maps/{mid}/kernels.json")
     require(doc["map"] == mid, "Wrong map in candidate index")
     valid_domains = (None,) if typed else (None, "D000001")
@@ -243,8 +288,12 @@ def get(*, map, strategy=None, dtype=np.float64, client=None, backend=None, kern
              and kind in i["data_types"] and "row-major" in i["layouts"]
              and i["domain"] in valid_domains and i["conditions"] in ({}, {"assumptions": []})
              and i["batched"] is True]
-    runnable, rejected = _options(impls, kind, kernel, backend)
-    what = f"{slug} in {kind}"
+    runnable, rejected = _options(impls, kind, kernel, backend, algorithm, circuit)
+    scope = ", ".join(f"{name}={value}" for name, value in (("algorithm", algorithm), ("circuit", circuit))
+                      if value is not None)
+    what = f"{slug} in {kind}" + (f" with {scope}" if scope else "")
+    if scope and not runnable and kernel is None:
+        raise LookupError(_unmet(f"No compatible kernel for {what}.", tuple(rejected.items()), None, None))
     note = "" if chosen else " (the default)"
     selection = None
     board = None
@@ -369,6 +418,8 @@ def get(*, map, strategy=None, dtype=np.float64, client=None, backend=None, kern
         reason = (f"fastest: {kid} ({k['backend']}) has the lowest median time ({score:.3g} ns per "
                   f"evaluation) among kernels of {slug} timed on {cpu} for batches of {p['batch_size']} "
                   f"({p['protocol']}){_met(tolerances)}")
+    if scope:
+        reason += f". Restricted to {scope}"
     if selection is not None and selection.skipped:
         reason += ". Passed over: " + "; ".join(f"{s} ({why})" for s, why in selection.skipped)
     return _bind(client, manifest, mid, slug, impl, k, builds[0]["sha256"], dt, kind, params, typed,

@@ -94,6 +94,7 @@ class Client:
         self._loopback = bool(loopback)
         self._timeout = timeout
         self._map_index = None
+        self._selector_slugs = {}
         self._active = None
         self.cache_dir = Path(cache_dir) if cache_dir is not None else \
             _trust.xdg("XDG_CACHE_HOME", ".cache") / "opentanuki" / "v1"
@@ -158,6 +159,8 @@ class Client:
                 require(location, "Redirect without a location")
                 url = urljoin(url, location)
                 continue
+            if status == 404:
+                raise FileNotFoundError(f"GET {url} returned HTTP 404")
             if status != 200:
                 raise OSError(f"GET {url} returned HTTP {status}")
             require(len(data) <= limit, f"Oversize response for {url}")
@@ -246,6 +249,33 @@ class Client:
             raise LookupError(f"Unknown map {name!r}")
         require(re.fullmatch("M[0-9]{6,}|local-(?:group|loop)-multiplication", mid), "Invalid map ID")
         return mid, names[mid]
+
+    def _record(self, kind, name, update):
+        """Read an active selector record. IDs avoid the large collection indexes."""
+        pattern = {"algorithm": "A", "circuit": "C", "kernel": "K"}[kind] + "[0-9]{6,}"
+        key = name
+        if not re.fullmatch(pattern, name):
+            if kind == "kernel":
+                raise LookupError(f"Unknown kernel {name!r}")
+            cached = self._selector_slugs.get(kind)
+            if cached is None or cached[0] != update:
+                index = self._json(f"index/{kind}s.json", 64 << 20)
+                require(index.get("collection") == kind + "s" and isinstance(index.get("slugs"), dict),
+                        f"Invalid {kind} index")
+                cached = self._selector_slugs[kind] = (update, index["slugs"])
+            key = cached[1].get(name)
+            if key is None:
+                raise LookupError(f"Unknown {kind} {name!r}")
+            require(isinstance(key, str) and re.fullmatch(pattern, key), f"Invalid {kind} ID")
+        try:
+            record = self._json(f"{kind}s/{key}.json")
+        except FileNotFoundError as exc:
+            raise LookupError(f"Unknown {kind} {name!r}") from exc
+        require(isinstance(record, dict) and record.get("id") == key, f"Wrong {kind} record for {key}")
+        if "retired" in record.get("_meta", {}):
+            raise LookupError(f"Retired {kind} {key}")
+        require(name == key or record.get("slug") == name, f"Inconsistent {kind} slug for {key}")
+        return record
 
     def _descriptor(self, sha):
         require(_trust.DIGEST.fullmatch(sha), "Invalid artifact digest")
