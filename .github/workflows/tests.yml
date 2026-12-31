@@ -1,0 +1,81 @@
+name: Package tests
+
+# Build the client extension and run its tests against a loopback API. The integration suites compile two
+# quaternion kernels and the fastCD coefficient tables at the revisions that tools/local_site.py and
+# tools/coefficients.py pin, and read the leaderboard code of the api repository, so those three checkouts sit
+# beside this one. The tests run only when a file they read changes.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "python/**"
+      - "src/**"
+      - "include/**"
+      - "tools/**"
+      - "tests/**"
+      - "setup.py"
+      - "pyproject.toml"
+      - "MANIFEST.in"
+      - ".github/workflows/tests.yml"
+  pull_request:
+    paths:
+      - "python/**"
+      - "src/**"
+      - "include/**"
+      - "tools/**"
+      - "tests/**"
+      - "setup.py"
+      - "pyproject.toml"
+      - "MANIFEST.in"
+      - ".github/workflows/tests.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  tests:
+    name: Build and test on Linux x86-64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          path: opentanuki
+          persist-credentials: false
+      - name: Read the pinned fixture revisions
+        id: pins
+        working-directory: opentanuki
+        run: |
+          echo "kernels=$(sed -n 's/^REVISION = "\(.*\)"/\1/p' tools/local_site.py)" >> "$GITHUB_OUTPUT"
+          echo "fastcd=$(sed -n 's/^FASTCD_REVISION = "\(.*\)"/\1/p' tools/coefficients.py)" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v6
+        with:
+          repository: opentanuki/kernels
+          ref: ${{ steps.pins.outputs.kernels }}
+          path: kernels
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          repository: TANUKI-CD/fastCD
+          ref: ${{ steps.pins.outputs.fastcd }}
+          path: fastcd
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          repository: opentanuki/api
+          path: api
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install the package with its demo dependencies
+        working-directory: opentanuki
+        run: python -m pip install ".[demo]"
+      - name: Run the tests
+        working-directory: opentanuki
+        run: python -B -m unittest discover -s tests -t . -v
