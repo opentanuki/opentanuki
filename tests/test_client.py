@@ -91,6 +91,22 @@ class ClientPolicy(unittest.TestCase):
             with self.assertRaises(TypeError):
                 ot.Client(Path("https://api.opentanuki.com/v1"))
 
+    def test_pages_project_path(self):
+        base = "https://opentanuki.github.io/api/v1"
+        with patch.object(_keys, "KEYS", SHIPPED):
+            client = ot.Client(base, state_dir=self.tmp/"state", cache_dir=self.tmp/"cache")
+            log = self.replay(client, Response(200, b"{}"))
+            client._json("manifest.signed.json")
+            self.assertEqual(log, [(("https", "opentanuki.github.io", 443), "/api/v1/manifest.signed.json")])
+            for other in ("https://opentanuki.github.io/v1", "https://opentanuki.github.io/another/v1",
+                          base + "?redirect", base + "/../v1"):
+                with self.assertRaises(ot.VerificationError):
+                    ot.Client(other)
+            with self.assertRaises(ot.VerificationError):
+                ot.Client(base, trusted_keys={"k": KEY})
+            with self.assertRaises(ot.VerificationError):
+                client._target(base + "/../../other", False)
+
     def test_custom_keys_only_for_loopback(self):
         with self.assertRaisesRegex(ot.VerificationError, "loopback"):
             ot.Client("https://api.opentanuki.com/v1", trusted_keys={"k": KEY})

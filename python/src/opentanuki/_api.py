@@ -17,8 +17,8 @@ from ._version import __version__
 
 DEFAULT_URL = "https://api.opentanuki.com/v1"
 # Hosts the client may contact. Native libraries can also come from the
-# kernels repository's GitHub Releases assets.
-API_HOSTS = ("api.opentanuki.com",)
+# API and kernels repositories' GitHub Releases assets.
+PAGES_URL = "https://opentanuki.github.io/api/v1"
 ASSET_HOSTS = ("api.opentanuki.com", "github.com", "objects.githubusercontent.com",
                "release-assets.githubusercontent.com")
 LOOPBACK = re.compile(r"http://127[.]0[.]0[.]1:([0-9]{1,5})/v1")
@@ -77,10 +77,8 @@ class Client:
             port = int(loopback[1])
             require(0 < port <= 65535, "Invalid loopback port")
         else:
-            parts = urlsplit(url)
-            require(parts.scheme == "https" and parts.netloc in API_HOSTS and parts.path == "/v1"
-                    and not parts.query and not parts.fragment,
-                    f"Expected https://{API_HOSTS[0]}/v1 or a loopback test server, not {url}")
+            require(url in (DEFAULT_URL, PAGES_URL),
+                    f"Expected {DEFAULT_URL}, {PAGES_URL} or a loopback test server, not {url}")
         if trusted_keys is not None:
             require(loopback, "Custom trusted keys are accepted only for a loopback test server")
             self._keyring = _trust.Keyring(trusted_keys)
@@ -112,7 +110,10 @@ class Client:
             require(url.startswith(self.url + "/"), f"Unapproved download location {url}")
             return "http", "127.0.0.1", int(LOOPBACK.match(url)[1]), url[len(self.url) - 3:]
         parts = urlsplit(url)
-        hosts = ASSET_HOSTS if asset else API_HOSTS
+        if not asset:
+            require(url.startswith(self.url + "/") and not any(
+                p in (".", "..") for p in parts.path.split("/")), "Unapproved API path")
+        hosts = ASSET_HOSTS if asset else (urlsplit(self.url).netloc,)
         require(parts.scheme == "https" and parts.netloc in hosts and parts.path.startswith("/"),
                 f"Unapproved download location {url}")
         return "https", parts.netloc, 443, parts.path + ("?" + parts.query if parts.query else "")
