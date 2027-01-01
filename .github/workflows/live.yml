@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: [".github/workflows/live.yml", "tests/live_api.py", "python/src/opentanuki/_keys.py"]
+    paths: [".github/workflows/live.yml", "tests/live_api.py", "python/src/opentanuki/**"]
 
 permissions:
   contents: read

@@ -62,9 +62,14 @@ class Quaternion(LocalAPI):
         for dtype, tol in [(np.float32, 1e-5), (np.float64, 3e-14)]:
             for name in ["auto", *self.built[1]]:
                 with self.subTest(dtype=dtype, backend=name):
-                    if name in ("avx2", "avx512") and not {"avx2", "avx512f"}.intersection(features):
-                        with self.assertRaisesRegex(LookupError, "CPU lacks"):
+                    required = self.built[0][0]["variants"][name]["requires"] if name != "auto" else ()
+                    if not set(required) <= features:
+                        # The leaderboard can omit unmeasured backends entirely.
+                        with self.assertRaisesRegex(LookupError, "No kernel meets"):
                             self.get(dtype=dtype, backend=name)
+                        kid = self.built[0][0]["variants"][name]["kernel"]
+                        with self.assertRaisesRegex(LookupError, "CPU lacks"):
+                            self.get(dtype=dtype, kernel=kid)
                         continue
                     mul = self.get(dtype=dtype, backend=name)
                     if name != "auto":
@@ -336,22 +341,27 @@ class Quaternion(LocalAPI):
 
     def test_default_skips_kernels_the_cpu_cannot_run(self):
         ranking = self.ranking("float64")
-        vector = next(e for e in ranking if e["backend"] == "avx512")
+        # The local publisher only measures instructions supported on this runner.
+        variants = self.built[0][0]["variants"]
+        vector = next((e for e in ranking if e["backend"] != "scalar"), None)
+        if vector is None:
+            self.skipTest("No measured vector kernel on this CPU")
+        required = sorted(variants[vector["backend"]]["requires"])
+        remaining = [e for e in ranking if e["kernel"] != vector["kernel"]]
 
         def promote(board):
             entry, = (e for e in board["stability"].values() if e["profile"]["dtype"] == "float64")
             first = dict(vector, score=ranking[0]["score"] / 2)
-            entry["ranking"] = [first] + [e for e in entry["ranking"] if e["kernel"] != vector["kernel"]]
+            entry["ranking"] = [first] + remaining
 
         with self.alter(self.board, promote):
-            if {"avx2", "avx512f"} <= _leaders.host_features():
-                self.assertEqual(self.get().kernel, vector["kernel"])
-            with patch.object(_leaders, "host_features", return_value=frozenset({"sse2"})):
+            self.assertEqual(self.get().kernel, vector["kernel"])
+            with patch.object(_leaders, "host_features", return_value=frozenset()):
                 mul = self.get()
-        expected = next(e for e in ranking if e["backend"] in ("scalar", "sse2"))
+        expected = next(e for e in remaining if e["backend"] == "scalar")
         self.assertEqual(mul.kernel, expected["kernel"])
-        self.assertEqual(mul.selection.skipped[0], (vector["kernel"], "CPU lacks avx2, avx512f"))
-        self.assertEqual(mul.selection.rank, 2)
+        self.assertEqual(mul.selection.skipped[0], (vector["kernel"], "CPU lacks " + ", ".join(required)))
+        self.assertEqual(mul.selection.rank, 2 + remaining.index(expected))
         self.assertIn("Passed over: " + vector["kernel"], mul.reason)
 
     def test_default_follows_stability_refresh(self):
