@@ -1,0 +1,37 @@
+name: Live v1 API
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [".github/workflows/live.yml", "tests/live_api.py", "python/src/opentanuki/_keys.py"]
+
+permissions:
+  contents: read
+
+jobs:
+  live:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Build and install the wheel
+        run: |
+          python -m pip wheel --no-deps --wheel-dir dist .
+          python -m pip install dist/*.whl
+      - name: Download, verify and execute published kernels
+        run: python -I tests/live_api.py
+      - uses: actions/upload-artifact@v6
+        with:
+          name: tested-wheel-${{ matrix.runner }}
+          path: dist/*.whl
+          if-no-files-found: error
+          retention-days: 7

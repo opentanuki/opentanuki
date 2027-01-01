@@ -16,9 +16,11 @@ Rotation:
    without the new key are no longer supported, then sign with the new key.
 4. Publish a manifest that revokes the old ID. Clients persist revocations.
 5. Remove the old key in a later release.
-
-This development build ships no production key yet, so it can only talk to
-a loopback test server whose keys the caller passes explicitly.
 """
 
-KEYS = {}
+KEYS = {
+    "ot-v1-a": {
+        "public_key": "sefSnLa2Xz2E1UZfVhszDkqImPwthkZKqYBNT/u8Tpc=",
+        "roles": ["manifest", "leaderboards", "artifacts"],
+    },
+}

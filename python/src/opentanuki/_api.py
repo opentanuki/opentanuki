@@ -15,10 +15,11 @@ from . import _keys, _trust
 from ._trust import VerificationError, decode, require
 from ._version import __version__
 
-DEFAULT_URL = "https://api.opentanuki.com/v1"
+PAGES_URL = "https://opentanuki.github.io/api/v1"
+DOMAIN_URL = "https://api.opentanuki.com/v1"
+DEFAULT_URL = PAGES_URL
 # Hosts the client may contact. Native libraries can also come from the
 # API and kernels repositories' GitHub Releases assets.
-PAGES_URL = "https://opentanuki.github.io/api/v1"
 ASSET_HOSTS = ("api.opentanuki.com", "github.com", "objects.githubusercontent.com",
                "release-assets.githubusercontent.com")
 LOOPBACK = re.compile(r"http://127[.]0[.]0[.]1:([0-9]{1,5})/v1")
@@ -77,8 +78,8 @@ class Client:
             port = int(loopback[1])
             require(0 < port <= 65535, "Invalid loopback port")
         else:
-            require(url in (DEFAULT_URL, PAGES_URL),
-                    f"Expected {DEFAULT_URL}, {PAGES_URL} or a loopback test server, not {url}")
+            require(url in (DOMAIN_URL, PAGES_URL),
+                    f"Expected {DOMAIN_URL}, {PAGES_URL} or a loopback test server, not {url}")
         if trusted_keys is not None:
             require(loopback, "Custom trusted keys are accepted only for a loopback test server")
             self._keyring = _trust.Keyring(trusted_keys)

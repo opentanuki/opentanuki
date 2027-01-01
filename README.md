@@ -40,7 +40,7 @@ README of every other repository introduces it and points back to these three.
 |---|---|
 | [opentanuki](https://github.com/opentanuki/opentanuki) | The Python package, which runs measured kernels on NumPy arrays |
 | [database](https://github.com/opentanuki/database) | The records: structures, maps, results, algorithms, circuits, implementations, and their sources |
-| [api](https://github.com/opentanuki/api) | The generator and the specification of the static API at `api.opentanuki.com` |
+| [api](https://github.com/opentanuki/api) | The generator and specification of the static [v1 API](https://opentanuki.github.io/api/v1/manifest.json) |
 | [kernels](https://github.com/opentanuki/kernels) | Native C kernels for the maps, with their tests and measurements |
 | [lean-proofs](https://github.com/opentanuki/lean-proofs) | The Lean proofs of results, circuits, and kernel accuracy |
 | [opentanuki.com](https://github.com/opentanuki/opentanuki.com) | The website, built from the database |
@@ -243,11 +243,12 @@ interpreter lock for batches of 256 or more products.
 
 ## Trust and offline use
 
-The package trusts only the public keys that ship with it. The default
-`ot.Client()` reads `https://api.opentanuki.com/v1` over HTTPS from approved
-hosts and verifies the Ed25519 signatures on the manifest, the leaderboards, and
-each artifact descriptor, together with their rollback counters and expiry
-times. Before a binding loads a library, it checks the signed export, the file
+The default `ot.Client()` reads `https://opentanuki.github.io/api/v1` from
+GitHub Pages and downloads compiled kernels from GitHub Releases. The package
+ships the Ed25519 public key `ot-v1-a` and verifies signatures on the manifest,
+the leaderboards and each artifact descriptor. It also checks the rollback
+counters and expiry times on the manifest and leaderboards. Before a binding
+loads a library, it checks the signed export, the file
 size, the SHA-256 digest, the platform, the C library, the ABI, the
 implementation's dimensions, the fused multiply-add flag, and the availability
 of the backend. A profile from the website without a signed artifact can never

@@ -66,11 +66,25 @@ class ClientPolicy(unittest.TestCase):
         client._connect = lambda scheme, host, port: Connection(log, queue, (scheme, host, port))
         return log
 
-    def test_this_build_ships_no_production_key(self):
-        self.assertEqual(_keys.KEYS, {})
+    def test_production_key(self):
+        self.assertEqual(_keys.KEYS, {"ot-v1-a": dict(
+            public_key="sefSnLa2Xz2E1UZfVhszDkqImPwthkZKqYBNT/u8Tpc=",
+            roles=["manifest", "leaderboards", "artifacts"])})
+        client = ot.Client(state_dir=self.tmp/"state", cache_dir=self.tmp/"cache")
+        self.assertEqual(client.url, "https://opentanuki.github.io/api/v1")
+        # The right key ID alone does not grant trust.
+        signed = Ed25519PrivateKey.generate().sign(b"{}")
+        forged = dict(key_id="ot-v1-a", payload="e30=", signature=b64encode(signed).decode())
+        for role in _trust.ROLES:
+            with self.subTest(role=role), self.assertRaises(ot.VerificationError):
+                client._keyring.open(forged, role)
+
+    @patch.object(_keys, "KEYS", {})
+    def test_missing_trust_fails_closed(self):
         with self.assertRaisesRegex(ot.VerificationError, "ships no trusted signing keys"):
             ot.Client()
 
+    @patch.object(_keys, "KEYS", {})
     def test_configuration_files_grant_no_trust(self):
         config = self.tmp/"client.json"
         config.write_text('{"url": "http://127.0.0.1:9/v1", "public_key": "%s"}' % KEY)
@@ -81,7 +95,7 @@ class ClientPolicy(unittest.TestCase):
             ot.Client(str(config))
 
     def test_approved_api_hosts(self):
-        self.assertEqual(self.https().url, "https://api.opentanuki.com/v1")
+        self.assertEqual(ot.Client("https://api.opentanuki.com/v1").url, "https://api.opentanuki.com/v1")
         with patch.object(_keys, "KEYS", SHIPPED):
             for url in ("http://api.opentanuki.com/v1", "https://example.org/v1", "https://api.opentanuki.com:8443/v1",
                         "https://user@api.opentanuki.com/v1", "https://api.opentanuki.com/v2",
@@ -127,7 +141,7 @@ class ClientPolicy(unittest.TestCase):
         log = self.replay(client, Response(302, location="https://api.opentanuki.com/v1/other.json"))
         with self.assertRaisesRegex(OSError, "HTTP 302"):
             client._json("manifest.json")
-        self.assertEqual(log, [(("https", "api.opentanuki.com", 443), "/v1/manifest.json")])
+        self.assertEqual(log, [(("https", "opentanuki.github.io", 443), "/api/v1/manifest.json")])
 
     def test_asset_redirects_stay_on_approved_hosts(self):
         client = self.https()
